@@ -440,7 +440,7 @@ class CameraController(
                 )
             }
         }
-        result.get(CaptureResult.STATISTICS_LENS_SHADING_MAP)?.let { map ->
+        result.get(CaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP)?.let { map ->
             val cols = map.columnCount
             val rows = map.rowCount
             if (cols > 1 && rows > 1) {
