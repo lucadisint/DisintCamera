@@ -23,7 +23,16 @@ class ProOverlayView(context: Context) : View(context) {
 
     private var focusX: Float = -1f
     private var focusY: Float = -1f
+    private var focusStartMs: Long = 0L
     private var focusUntilMs: Long = 0L
+    private val focusTicker = object : Runnable {
+        override fun run() {
+            invalidate()
+            if (System.currentTimeMillis() < focusUntilMs) {
+                postDelayed(this, 100L)
+            }
+        }
+    }
 
     private val gridPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.argb(90, 255, 255, 255)
@@ -36,7 +45,19 @@ class ProOverlayView(context: Context) : View(context) {
     private val focusPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.parseColor("#FBBF24")
         style = Paint.Style.STROKE
-        strokeWidth = 4f
+        strokeWidth = 3.5f
+    }
+    private val focusBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(95, 251, 191, 36)
+        style = Paint.Style.STROKE
+        strokeWidth = 2.5f
+    }
+    private val focusLabelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#FDE68A")
+        textSize = 23f
+        typeface = Typeface.DEFAULT_BOLD
+        textAlign = Paint.Align.CENTER
+        setShadowLayer(4f, 0f, 1f, Color.BLACK)
     }
     private val histBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.argb(150, 10, 16, 29)
@@ -109,12 +130,22 @@ class ProOverlayView(context: Context) : View(context) {
         invalidate()
     }
 
-    fun showFocusRing(x: Float, y: Float) {
+    fun showFocusRing(x: Float, y: Float, holdMs: Long = 5000L) {
+        removeCallbacks(focusTicker)
         focusX = x
         focusY = y
-        focusUntilMs = System.currentTimeMillis() + 1400L
+        focusStartMs = System.currentTimeMillis()
+        focusUntilMs = focusStartMs + holdMs
         invalidate()
-        postDelayed({ invalidate() }, 1450L)
+        postDelayed(focusTicker, 100L)
+    }
+
+    fun clearFocusRing() {
+        removeCallbacks(focusTicker)
+        focusUntilMs = 0L
+        focusX = -1f
+        focusY = -1f
+        invalidate()
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -270,10 +301,18 @@ class ProOverlayView(context: Context) : View(context) {
             }
         }
 
-        // 5. Anello Tap-to-Focus
-        if (focusX >= 0f && System.currentTimeMillis() < focusUntilMs) {
+        // 5. Anello Tap-to-Focus con blocco temporaneo AF (arco residuo + etichetta AF LOCK)
+        val nowMs = System.currentTimeMillis()
+        if (focusX >= 0f && nowMs < focusUntilMs) {
+            val total = (focusUntilMs - focusStartMs).coerceAtLeast(1L).toFloat()
+            val remainFrac = ((focusUntilMs - nowMs) / total).coerceIn(0f, 1f)
             val r = 56f
-            canvas.drawCircle(focusX, focusY, r, focusPaint)
+            canvas.drawCircle(focusX, focusY, r, focusBgPaint)
+            val oval = RectF(focusX - r, focusY - r, focusX + r, focusY + r)
+            canvas.drawArc(oval, -90f, 360f * remainFrac, false, focusPaint)
+            canvas.drawCircle(focusX, focusY, 5f, focusPaint)
+            val secLeft = ((focusUntilMs - nowMs + 999L) / 1000L).toInt().coerceAtLeast(1)
+            canvas.drawText("AF LOCK ${secLeft}s", focusX, focusY + r + 30f, focusLabelPaint)
         }
     }
 }

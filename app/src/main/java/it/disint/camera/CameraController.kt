@@ -96,8 +96,19 @@ class CameraController(
         private set
     private var extAutoSupportsZoom: Boolean = false
     private var extAutoSupportsEv: Boolean = false
+    private var extAutoSupportsAf: Boolean = false
     private var extAutoJpegSize: Size? = null
     private var extAutoPrevSize: Size? = null
+
+    // Blocco Tap-to-Focus temporaneo (5s) per impedire che l'AF scappi prima dello scatto
+    companion object {
+        const val TAP_FOCUS_HOLD_MS = 5000L
+    }
+    @Volatile private var focusHoldUntilMs: Long = 0L
+    @Volatile private var activeFocusRegion: Array<MeteringRectangle>? = null
+    private var releaseFocusRunnable: Runnable? = null
+
+    fun isTapFocusLocked(): Boolean = System.currentTimeMillis() < focusHoldUntilMs
 
     // Stato live aggiornato dal preview e dal giroscopio
     @Volatile var currentZoom: Float = 1.0f
@@ -160,7 +171,11 @@ class CameraController(
 
     fun selectZoom(z: Float) {
         currentZoom = z.coerceIn(zoomRange.lower, zoomRange.upper)
-        updatePreviewRequest()
+        if (isTapFocusLocked()) {
+            releaseTapFocusLock()
+        } else {
+            updatePreviewRequest()
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -356,6 +371,7 @@ class CameraController(
         supportsExtAuto = false
         extAutoSupportsZoom = false
         extAutoSupportsEv = false
+        extAutoSupportsAf = false
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
         try {
             val extChars = cameraManager.getCameraExtensionCharacteristics(id)
@@ -369,6 +385,7 @@ class CameraController(
                     val keys = extChars.getAvailableCaptureRequestKeys(CameraExtensionCharacteristics.EXTENSION_AUTOMATIC)
                     extAutoSupportsZoom = keys.contains(CaptureRequest.CONTROL_ZOOM_RATIO)
                     extAutoSupportsEv = keys.contains(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION)
+                    extAutoSupportsAf = keys.contains(CaptureRequest.CONTROL_AF_REGIONS) && keys.contains(CaptureRequest.CONTROL_AF_MODE)
                 }
             }
         } catch (_: Exception) {
@@ -378,10 +395,10 @@ class CameraController(
 
     fun buildHardwareDiagnosticsReport(): String {
         val sb = StringBuilder()
-        sb.appendLine("=== DISINT CAMERA v3.0 RAW+AI DIAGNOSTICS ===")
+        sb.appendLine("=== DISINT CAMERA v3.1 RAW+AI DIAGNOSTICS ===")
         sb.appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} | SDK ${Build.VERSION.SDK_INT}")
         sb.appendLine("RAW12 Engine: ready=$rawSurfaceBound ($rawSize, CFA=$cfaPattern, WL=${liveWhiteLevel.toInt()})")
-        sb.appendLine("EXT_AUTO: avail=$supportsExtAuto ($extAutoJpegSize) | zoom=$extAutoSupportsZoom ev=$extAutoSupportsEv")
+        sb.appendLine("EXT_AUTO: avail=$supportsExtAuto ($extAutoJpegSize) | zoom=$extAutoSupportsZoom ev=$extAutoSupportsEv af=$extAutoSupportsAf")
         sb.appendLine("Live: ${currentZoom}x [L$activePhysicalId] | ISO $lastIso | ${formatShutter(lastExposureNs)} | WB=[${liveNeutralWb.joinToString(",") { String.format(Locale.US, "%.2f", it) }}]")
         sb.appendLine("LSC Map: ${liveLscCols}x${liveLscRows} | BL=[${liveBlackLevels.joinToString(",") { it.toInt().toString() }}]")
         return sb.toString()
@@ -563,6 +580,18 @@ class CameraController(
             b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, evSteps)
             b.set(CaptureRequest.CONTROL_AE_LOCK, aeLocked)
             b.set(CaptureRequest.CONTROL_AWB_LOCK, aeLocked)
+            if (isTapFocusLocked() && activeFocusRegion != null) {
+                b.set(CaptureRequest.CONTROL_AF_REGIONS, activeFocusRegion)
+                b.set(CaptureRequest.CONTROL_AE_REGIONS, activeFocusRegion)
+                b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
+                b.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
+            } else {
+                val autoRegion = arrayOf(MeteringRectangle(0, 0, 0, 0, 0))
+                b.set(CaptureRequest.CONTROL_AF_REGIONS, autoRegion)
+                b.set(CaptureRequest.CONTROL_AE_REGIONS, autoRegion)
+                b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                b.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 b.set(CaptureRequest.CONTROL_ZOOM_RATIO, currentZoom.coerceIn(zoomRange.lower, zoomRange.upper))
             }
@@ -570,10 +599,12 @@ class CameraController(
         } catch (_: Exception) {}
     }
 
-    fun tapToFocus(normX: Float, normY: Float) {
+    fun tapToFocus(normX: Float, normY: Float, holdMs: Long = TAP_FOCUS_HOLD_MS) {
         val session = captureSession ?: return
         val b = previewBuilder ?: return
         try {
+            releaseFocusRunnable?.let { bgHandler?.removeCallbacks(it) }
+
             val sx = (normY * activeArray.width()).toInt().coerceIn(0, activeArray.width() - 1)
             val sy = ((1f - normX) * activeArray.height()).toInt().coerceIn(0, activeArray.height() - 1)
             val half = 180
@@ -584,14 +615,41 @@ class CameraController(
                 (sy + half).coerceAtMost(activeArray.height())
             )
             val region = arrayOf(MeteringRectangle(rect, MeteringRectangle.METERING_WEIGHT_MAX))
+            activeFocusRegion = region
+            focusHoldUntilMs = System.currentTimeMillis() + holdMs
+
             b.set(CaptureRequest.CONTROL_AF_REGIONS, region)
             b.set(CaptureRequest.CONTROL_AE_REGIONS, region)
             b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
+            // Trigger singolo AF_AUTO: mette a fuoco sul punto toccato e BLOCCA il fuoco lì!
             b.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START)
             session.capture(b.build(), null, bgHandler)
+
+            // Mantiene AF_MODE_AUTO + IDLE sul repeating così il fuoco NON scappa finché non scadono i 5s o scatti!
             b.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
-            b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
             session.setRepeatingRequest(b.build(), previewCallback, bgHandler)
+
+            val unlockTask = Runnable {
+                if (!isCapturing && System.currentTimeMillis() >= focusHoldUntilMs) {
+                    releaseTapFocusLock()
+                }
+            }
+            releaseFocusRunnable = unlockTask
+            bgHandler?.postDelayed(unlockTask, holdMs + 50L)
+        } catch (_: Exception) {}
+    }
+
+    fun releaseTapFocusLock() {
+        releaseFocusRunnable?.let { bgHandler?.removeCallbacks(it) }
+        releaseFocusRunnable = null
+        focusHoldUntilMs = 0L
+        activeFocusRegion = null
+        val session = captureSession ?: return
+        val b = previewBuilder ?: return
+        try {
+            b.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_CANCEL)
+            session.capture(b.build(), null, bgHandler)
+            updatePreviewRequest()
         } catch (_: Exception) {}
     }
 
@@ -797,7 +855,14 @@ class CameraController(
             set(CaptureRequest.SENSOR_EXPOSURE_TIME, expNs.coerceIn(expTimeRange.lower, expTimeRange.upper))
             set(CaptureRequest.SENSOR_SENSITIVITY, iso.coerceIn(isoRange.lower, isoRange.upper))
             set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_DAYLIGHT) // Luna illuminata dal Sole!
-            set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+            val lockedDist = lastFocusDistance
+            if (supportsManualFocus && lockedDist >= 0f) {
+                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+                set(CaptureRequest.LENS_FOCUS_DISTANCE, lockedDist)
+            } else {
+                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
+                set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 set(CaptureRequest.CONTROL_ENABLE_ZSL, false)
             }
@@ -1353,6 +1418,7 @@ class CameraController(
             val zVal = currentZoom.coerceIn(zoomRange.lower, zoomRange.upper)
             val evSteps = (evBias / evStep).roundToInt().coerceIn(evRange.lower, evRange.upper)
 
+            val afLockedNow = isTapFocusLocked() && activeFocusRegion != null
             val prevReq = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
                 addTarget(extPrevSurf)
                 if (extAutoSupportsZoom && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -1360,6 +1426,10 @@ class CameraController(
                 }
                 if (extAutoSupportsEv) {
                     set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, evSteps)
+                }
+                if (extAutoSupportsAf && afLockedNow) {
+                    set(CaptureRequest.CONTROL_AF_REGIONS, activeFocusRegion)
+                    set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
                 }
             }.build()
             sess.setRepeatingRequest(prevReq, exec, object : CameraExtensionSession.ExtensionCaptureCallback() {})
@@ -1372,6 +1442,10 @@ class CameraController(
                 }
                 if (extAutoSupportsEv) {
                     set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, evSteps)
+                }
+                if (extAutoSupportsAf && afLockedNow) {
+                    set(CaptureRequest.CONTROL_AF_REGIONS, activeFocusRegion)
+                    set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
                 }
                 set(CaptureRequest.JPEG_QUALITY, 100.toByte())
                 set(CaptureRequest.JPEG_ORIENTATION, jpegRotation)
@@ -1410,7 +1484,19 @@ class CameraController(
             set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
             set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
             set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
-            set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+            if (isTapFocusLocked()) {
+                val lockedDist = lastFocusDistance
+                if (supportsManualFocus && lockedDist >= 0f) {
+                    set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+                    set(CaptureRequest.LENS_FOCUS_DISTANCE, lockedDist)
+                } else {
+                    activeFocusRegion?.let { set(CaptureRequest.CONTROL_AF_REGIONS, it) }
+                    set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
+                    set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
+                }
+            } else {
+                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+            }
             lowIsoFpsRange?.let { set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
             val steps = (evBias / evStep).roundToInt().coerceIn(evRange.lower, evRange.upper)
             set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, steps)
@@ -1591,7 +1677,7 @@ class CameraController(
                 val exif = ExifInterface(pfd.fileDescriptor)
                 exif.setAttribute(ExifInterface.TAG_MAKE, Build.MANUFACTURER)
                 exif.setAttribute(ExifInterface.TAG_MODEL, Build.MODEL)
-                exif.setAttribute(ExifInterface.TAG_SOFTWARE, "Disint Camera v3.0 RAW+AI ${mode.label}")
+                exif.setAttribute(ExifInterface.TAG_SOFTWARE, "Disint Camera v3.1 RAW+AI ${mode.label}")
                 if (exif.getAttribute(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY).isNullOrEmpty()) {
                     exif.setAttribute(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY, iso.toString())
                 }
@@ -1627,6 +1713,10 @@ class CameraController(
     }
 
     fun closeCamera() {
+        releaseFocusRunnable?.let { bgHandler?.removeCallbacks(it) }
+        releaseFocusRunnable = null
+        focusHoldUntilMs = 0L
+        activeFocusRegion = null
         try { captureSession?.close() } catch (_: Exception) {}
         captureSession = null
         try { cameraDevice?.close() } catch (_: Exception) {}

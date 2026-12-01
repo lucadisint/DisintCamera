@@ -375,8 +375,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             if (event.action == MotionEvent.ACTION_DOWN) {
                 val nx = (event.x / v.width).coerceIn(0.05f, 0.95f)
                 val ny = (event.y / v.height).coerceIn(0.05f, 0.95f)
-                overlayView.showFocusRing(event.x, event.y)
-                cameraController.tapToFocus(nx, ny)
+                overlayView.showFocusRing(event.x, event.y, CameraController.TAP_FOCUS_HOLD_MS)
+                cameraController.tapToFocus(nx, ny, CameraController.TAP_FOCUS_HOLD_MS)
             }
             true
         }
@@ -593,6 +593,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     setMargins(dp(5), 0, dp(5), 0)
                 }
                 setOnClickListener {
+                    overlayView.clearFocusRing()
                     cameraController.selectZoom(z)
                     refreshZoomRow()
                 }
