@@ -137,13 +137,13 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             }
             showBanner(msg, autoHideMs = 2200L)
         }
-        aebBtn = makeTopChip("AEB") {
+        aebBtn = makeTopChip("DNG") {
             saveBrackets = !saveBrackets
             refreshTopChips()
             val msg = if (saveBrackets) {
-                "AEB+ ATTIVO: salva in Galleria sia l'HDR fuso sia i singoli scatti -EV / 0 / +EV"
+                "DNG+ ATTIVO: salva in Galleria sia il JPG 100% fuso sia il file RAW .DNG 12-bit originale"
             } else {
-                "AEB+ disattivo: salva solo la foto finale fusa in Galleria"
+                "DNG+ disattivo: salva solo il JPG 100% sviluppato dal RAW 12-bit"
             }
             showBanner(msg, autoHideMs = 2800L)
         }
@@ -501,7 +501,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     warmth = warmth,
                     timerSeconds = timerSeconds,
                     deviceOrientationDeg = deviceOrientationDeg,
-                    saveBrackets = saveBrackets,
+                    saveDng = saveBrackets,
                     useHardwareAi = isAutoBestMode
                 ) { stepMsg ->
                     runOnUiThread { showBanner(stepMsg) }
@@ -547,7 +547,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         detailBtn.text = when (detailLevel) { 0 -> "✦ Morb."; 2 -> "✦ Ultra"; else -> "✦ Nitido" }
         styleTopChip(detailBtn, detailLevel >= 1)
 
-        aebBtn.text = if (saveBrackets) "🎞 AEB+" else "🎞 AEB"
+        aebBtn.text = if (saveBrackets) "🎞 DNG+" else "🎞 DNG"
         styleTopChip(aebBtn, saveBrackets)
     }
 
