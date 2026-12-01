@@ -30,8 +30,14 @@ object HdrNative {
         sessionPtr: Long,
         mode: Int,
         detailStrength: Float,
-        warmth: Float,
+        colorProfile: Int,
         iso: Int,
+        outBitmap: Bitmap
+    ): Boolean
+
+    external fun fuseMoonAndCity(
+        cityBitmap: Bitmap,
+        moonBitmap: Bitmap,
         outBitmap: Bitmap
     ): Boolean
 

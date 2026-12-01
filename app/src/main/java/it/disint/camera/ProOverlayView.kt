@@ -11,7 +11,7 @@ class ProOverlayView(context: Context) : View(context) {
     var showLevel: Boolean = true
     var showHistogram: Boolean = true
     var showBestShotCoach: Boolean = true
-    var warmthPreviewAlpha: Int = 0 // 0 = Neutro, 14 = Tramonto, 28 = Caldo+
+    var colorProfilePreview: Int = 0 // 0=Neutro, 1=Tramonto, 2=Caldo+, 3=Mare, 4=Montagna
 
     private val warmthOverlayPaint = Paint()
 
@@ -123,10 +123,12 @@ class ProOverlayView(context: Context) : View(context) {
         val h = height.toFloat()
         if (w <= 0f || h <= 0f) return
 
-        // 0. Anteprima live del calore (Tramonto / Caldo+) direttamente sul mirino
-        if (warmthPreviewAlpha > 0) {
-            warmthOverlayPaint.color = Color.argb(warmthPreviewAlpha, 255, 145, 50)
-            canvas.drawRect(0f, 0f, w, h, warmthOverlayPaint)
+        // 0. Anteprima live delicata del profilo colore (Tramonto / Caldo+ / Mare / Montagna) sul mirino
+        when (colorProfilePreview) {
+            1 -> { warmthOverlayPaint.color = Color.argb(14, 255, 145, 50); canvas.drawRect(0f, 0f, w, h, warmthOverlayPaint) }
+            2 -> { warmthOverlayPaint.color = Color.argb(26, 255, 130, 40); canvas.drawRect(0f, 0f, w, h, warmthOverlayPaint) }
+            3 -> { warmthOverlayPaint.color = Color.argb(15, 20, 175, 240); canvas.drawRect(0f, 0f, w, h, warmthOverlayPaint) }
+            4 -> { warmthOverlayPaint.color = Color.argb(13, 35, 185, 110); canvas.drawRect(0f, 0f, w, h, warmthOverlayPaint) }
         }
 
         // 1. Griglia dei terzi
@@ -206,7 +208,9 @@ class ProOverlayView(context: Context) : View(context) {
             val badgeTop = vTop + 20f
             val orientTag = if (isLandscape) " ▭" else ""
             val title = "${bs.scene.icon} ${bs.scene.label}$orientTag  ·  ${bs.qualityScore}%"
-            val warmthTxt = when (bs.recommendedWarmth) { 0 -> "Neutro"; 2 -> "Caldo+"; else -> "Tram." }
+            val warmthTxt = when (bs.recommendedWarmth) {
+                0 -> "Neutro"; 1 -> "Tram."; 2 -> "Caldo+"; 3 -> "Mare"; else -> "Mont."
+            }
             val detailTxt = when (bs.recommendedDetail) { 0 -> "Morb."; 2 -> "Ultra"; else -> "Nitido" }
             val evTxt = if (abs(bs.recommendedEv) > 0.05f) String.format(" · EV%+.1f", bs.recommendedEv) else ""
             val sub = "Auto: ${bs.recommendedMode.label} · $detailTxt · $warmthTxt$evTxt"

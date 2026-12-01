@@ -839,23 +839,20 @@ FloatImg runSyntheticHdrPlus(const std::vector<Frame> &frames, int w, int h, int
     return runMertensFusion(synth, w, h, 1);
 }
 
-// ---------------- FINISHING PRO PULITO: ZERO ARTEFATTI CROMATICI + MICRO-DETTAGLIO Y ----------------
+// ---------------- FINISHING PRO PULITO: PROFILI SCENA (TRAMONTO/MARE/MONTAGNA) + MICRO-DETTAGLIO Y ----------------
 
-void applyFinishingAndWriteBitmap(const FloatImg &src, float detailStrength, float warmth, int iso,
+void applyFinishingAndWriteBitmap(const FloatImg &src, float detailStrength, int colorProfile, int iso,
                                   uint32_t *dstArgb, int w, int h) {
-    // Soglia anti-rumore dinamica sull'Unsharp Mask: ZERO sbavature colore (niente blur Cb/Cr!)
     float noiseGate = 0.012f + clampf((static_cast<float>(iso) - 100.0f) / 700.0f, 0.0f, 1.0f) * 0.025f;
     float isoSharpScale = 1.0f - clampf((static_cast<float>(iso) - 300.0f) / 1200.0f, 0.0f, 0.65f);
-    float effDetail = detailStrength * isoSharpScale;
+    float profSharpBoost = (colorProfile == 4) ? 0.14f : ((colorProfile == 3) ? 0.06f : 0.0f);
+    float effDetail = (detailStrength + profSharpBoost) * isoSharpScale;
     bool doSharpen = effDetail > 0.02f;
 
     FloatImg blurred;
     if (doSharpen) {
         blurred = blur5x5(src);
     }
-
-    float rGain = 1.0f + warmth * 0.065f;
-    float bGain = 1.0f - warmth * 0.065f;
 
     parallelFor(h, [&](int ys, int ye) {
         for (int y = ys; y < ye; ++y) {
@@ -867,7 +864,6 @@ void applyFinishingAndWriteBitmap(const FloatImg &src, float detailStrength, flo
                 float g = clampf(src.data[i3 + 1], 0.0f, 1.0f);
                 float b = clampf(src.data[i3 + 2], 0.0f, 1.0f);
 
-                // Unsharp Mask SOLO sulla luminanza Y: preserva il 100% della fedeltà cromatica!
                 if (doSharpen) {
                     float yOrig = 0.299f * r + 0.587f * g + 0.114f * b;
                     float yBlur = 0.299f * blurred.data[i3] +
@@ -882,11 +878,37 @@ void applyFinishingAndWriteBitmap(const FloatImg &src, float detailStrength, flo
                     b += delta;
                 }
 
-                // Calore tramonto delicato e naturale
-                r *= rGain;
-                b *= bGain;
+                // Profili colore fotografici: 0=Neutro, 1=Tramonto, 2=Caldo+, 3=Mare (CPL), 4=Montagna (Dehaze)
+                if (colorProfile == 1) {
+                    r *= 1.045f;
+                    b *= 0.955f;
+                } else if (colorProfile == 2) {
+                    r *= 1.085f;
+                    g *= 1.010f;
+                    b *= 0.915f;
+                } else if (colorProfile == 3) {
+                    r *= 0.970f;
+                    g *= 1.008f;
+                    b *= 1.045f;
+                    float blueDom = clampf((b - r) * 2.5f, 0.0f, 1.0f);
+                    r -= blueDom * 0.025f;
+                    g += blueDom * 0.012f;
+                    b += blueDom * 0.028f;
+                    float syM = 0.299f * r + 0.587f * g + 0.114f * b;
+                    float satBoost = 1.0f + blueDom * 0.16f;
+                    r = syM + (r - syM) * satBoost;
+                    g = syM + (g - syM) * satBoost;
+                    b = syM + (b - syM) * satBoost;
+                } else if (colorProfile == 4) {
+                    float minC = std::min(r, std::min(g, b));
+                    float haze = clampf((minC - 0.12f) * 0.16f, 0.0f, 0.055f);
+                    r = (r - haze * 0.65f) * 1.03f;
+                    g = (g - haze * 0.75f) * 1.04f;
+                    b = (b - haze * 1.05f) * 1.02f;
+                    float greenDom = clampf((g - std::max(r, b)) * 3.0f, 0.0f, 1.0f);
+                    g += greenDom * 0.025f;
+                }
 
-                // Contrasto micro-pulito leggerissimo (8%) senza alterare i colori
                 auto softContrast = [](float v) -> float {
                     v = clampf(v, 0.0f, 1.0f);
                     float s = v * v * (3.0f - 2.0f * v);
@@ -1024,7 +1046,7 @@ Java_it_disint_camera_HdrNative_addBitmapFrame(JNIEnv *env, jobject thiz, jlong 
 JNIEXPORT jboolean JNICALL
 Java_it_disint_camera_HdrNative_processToBitmap(
         JNIEnv *env, jobject thiz, jlong ptr,
-        jint mode, jfloat detailStrength, jfloat warmth, jint iso, jobject outBitmap) {
+        jint mode, jfloat detailStrength, jint colorProfile, jint iso, jobject outBitmap) {
     (void) thiz;
     auto *s = reinterpret_cast<HdrSession *>(ptr);
     if (!s || s->frames.empty()) return JNI_FALSE;
@@ -1084,8 +1106,284 @@ Java_it_disint_camera_HdrNative_processToBitmap(
         fused = runMertensFusion(validFrames, w, h, newRefIdx);
     }
 
-    applyFinishingAndWriteBitmap(fused, detailStrength, warmth, iso, static_cast<uint32_t *>(pixels), w, h);
+    applyFinishingAndWriteBitmap(fused, detailStrength, colorProfile, iso, static_cast<uint32_t *>(pixels), w, h);
     AndroidBitmap_unlockPixels(env, outBitmap);
+    return JNI_TRUE;
+}
+
+/**
+ * FUSIONE REALE LUNA + CITTÀ ILLUMINATA (Doppia Esposizione Astrofotografica — ZERO texture finte AI!):
+ * 1. Individua il disco lunare esposto correttamente (1/300s ISO 100) in moonBitmap.
+ * 2. Individua il centro esatto del disco lunare bruciato in cityBitmap e allinea con precisione sub-pixel.
+ * 3. Esalta i micro-dettagli dei crateri/mari lunari, doma l'alone bianco intorno alla Luna nel cielo
+ *    e lascia intatta al 100% tutta la città illuminata sotto!
+ */
+JNIEXPORT jboolean JNICALL
+Java_it_disint_camera_HdrNative_fuseMoonAndCity(
+        JNIEnv *env, jobject thiz,
+        jobject cityBitmap, jobject moonBitmap, jobject outBitmap) {
+    (void) thiz;
+    AndroidBitmapInfo cInfo, mInfo, oInfo;
+    if (AndroidBitmap_getInfo(env, cityBitmap, &cInfo) != ANDROID_BITMAP_RESULT_SUCCESS) return JNI_FALSE;
+    if (AndroidBitmap_getInfo(env, moonBitmap, &mInfo) != ANDROID_BITMAP_RESULT_SUCCESS) return JNI_FALSE;
+    if (AndroidBitmap_getInfo(env, outBitmap, &oInfo) != ANDROID_BITMAP_RESULT_SUCCESS) return JNI_FALSE;
+
+    int w = static_cast<int>(cInfo.width);
+    int h = static_cast<int>(cInfo.height);
+    if (static_cast<int>(oInfo.width) != w || static_cast<int>(oInfo.height) != h) return JNI_FALSE;
+    int mw = static_cast<int>(mInfo.width);
+    int mh = static_cast<int>(mInfo.height);
+
+    void *cPx = nullptr, *mPx = nullptr, *oPx = nullptr;
+    if (AndroidBitmap_lockPixels(env, cityBitmap, &cPx) != ANDROID_BITMAP_RESULT_SUCCESS) return JNI_FALSE;
+    if (AndroidBitmap_lockPixels(env, moonBitmap, &mPx) != ANDROID_BITMAP_RESULT_SUCCESS) {
+        AndroidBitmap_unlockPixels(env, cityBitmap);
+        return JNI_FALSE;
+    }
+    if (AndroidBitmap_lockPixels(env, outBitmap, &oPx) != ANDROID_BITMAP_RESULT_SUCCESS) {
+        AndroidBitmap_unlockPixels(env, moonBitmap);
+        AndroidBitmap_unlockPixels(env, cityBitmap);
+        return JNI_FALSE;
+    }
+
+    const auto *city = static_cast<const uint32_t *>(cPx);
+    const auto *moon = static_cast<const uint32_t *>(mPx);
+    auto *out = static_cast<uint32_t *>(oPx);
+
+    auto lumOf = [](uint32_t p) -> int {
+        int r = static_cast<int>(p & 0xFFu);
+        int g = static_cast<int>((p >> 8) & 0xFFu);
+        int b = static_cast<int>((p >> 16) & 0xFFu);
+        return (77 * r + 150 * g + 29 * b) >> 8;
+    };
+
+    // 1. Trova il picco del disco lunare in moonBitmap (griglia 40x30 per ignorare eventuali lampioni isolati in basso)
+    constexpr int CGX = 40, CGY = 30;
+    uint64_t cellScore[CGY][CGX] = {{0}};
+    int maxSearchY = (mh * 85) / 100;
+    for (int y = 0; y < maxSearchY; y += 2) {
+        int cy = std::min(CGY - 1, (y * CGY) / mh);
+        const uint32_t *mRow = &moon[static_cast<size_t>(y) * mw];
+        for (int x = 0; x < mw; x += 2) {
+            int l = lumOf(mRow[x]);
+            if (l > 32) {
+                int cx = std::min(CGX - 1, (x * CGX) / mw);
+                cellScore[cy][cx] += static_cast<uint64_t>(l);
+            }
+        }
+    }
+    int peakCx = -1, peakCy = -1;
+    uint64_t peakScore = 0;
+    for (int cy = 0; cy < CGY; ++cy) {
+        for (int cx = 0; cx < CGX; ++cx) {
+            if (cellScore[cy][cx] > peakScore) {
+                peakScore = cellScore[cy][cx];
+                peakCx = cx;
+                peakCy = cy;
+            }
+        }
+    }
+
+    // Se non c'è nessuna Luna visibile nello scatto breve, copia direttamente cityBitmap senza rovinare nulla
+    if (peakCx < 0 || peakScore < 600ULL) {
+        std::memcpy(out, city, static_cast<size_t>(w) * h * sizeof(uint32_t));
+        AndroidBitmap_unlockPixels(env, outBitmap);
+        AndroidBitmap_unlockPixels(env, moonBitmap);
+        AndroidBitmap_unlockPixels(env, cityBitmap);
+        return JNI_TRUE;
+    }
+
+    // Calcola centroide e raggio esatti della Luna in una finestra intorno al picco
+    int estMx = ((peakCx * 2 + 1) * mw) / (CGX * 2);
+    int estMy = ((peakCy * 2 + 1) * mh) / (CGY * 2);
+    int winR = std::max(mw, mh) / 6;
+    double sumMx = 0.0, sumMy = 0.0, sumMw = 0.0;
+    size_t moonPixCnt = 0;
+    for (int y = std::max(0, estMy - winR); y < std::min(mh, estMy + winR); y += 2) {
+        const uint32_t *mRow = &moon[static_cast<size_t>(y) * mw];
+        for (int x = std::max(0, estMx - winR); x < std::min(mw, estMx + winR); x += 2) {
+            int l = lumOf(mRow[x]);
+            if (l > 26) {
+                double wt = static_cast<double>(l);
+                sumMx += x * wt;
+                sumMy += y * wt;
+                sumMw += wt;
+                moonPixCnt++;
+            }
+        }
+    }
+    if (moonPixCnt < 10) {
+        std::memcpy(out, city, static_cast<size_t>(w) * h * sizeof(uint32_t));
+        AndroidBitmap_unlockPixels(env, outBitmap);
+        AndroidBitmap_unlockPixels(env, moonBitmap);
+        AndroidBitmap_unlockPixels(env, cityBitmap);
+        return JNI_TRUE;
+    }
+
+    float mxMoon = static_cast<float>(sumMx / sumMw);
+    float myMoon = static_cast<float>(sumMy / sumMw);
+    // Area in pixel pieni (step 2 -> x4) -> raggio del disco lunare
+    float rMoon = std::max(14.0f, std::sqrt(static_cast<float>(moonPixCnt * 4) / 3.14159f));
+
+    // Scala coordinate se moonBitmap e cityBitmap hanno dimensioni leggermente diverse
+    float scaleX = static_cast<float>(mw) / static_cast<float>(w);
+    float scaleY = static_cast<float>(mh) / static_cast<float>(h);
+    float estCityX = mxMoon / scaleX;
+    float estCityY = myMoon / scaleY;
+    float rCity = rMoon / scaleX;
+
+    // 2. Trova il centroide del disco lunare bruciato in cityBitmap entro +-15% dello schermo (compensa mosso a mano libera!)
+    int searchCityR = std::max(w, h) / 7;
+    double sumCx = 0.0, sumCy = 0.0, sumCw = 0.0;
+    size_t cityBlobCnt = 0;
+    for (int y = std::max(0, static_cast<int>(estCityY) - searchCityR);
+         y < std::min(h, static_cast<int>(estCityY) + searchCityR); y += 2) {
+        const uint32_t *cRow = &city[static_cast<size_t>(y) * w];
+        for (int x = std::max(0, static_cast<int>(estCityX) - searchCityR);
+             x < std::min(w, static_cast<int>(estCityX) + searchCityR); x += 2) {
+            int l = lumOf(cRow[x]);
+            if (l > 232) {
+                double d2 = (x - estCityX) * (x - estCityX) + (y - estCityY) * (y - estCityY);
+                double wt = static_cast<double>(l - 220) / (1.0 + d2 * 1e-5);
+                sumCx += x * wt;
+                sumCy += y * wt;
+                sumCw += wt;
+                cityBlobCnt++;
+            }
+        }
+    }
+
+    float mxCity = (cityBlobCnt >= 8 && sumCw > 1.0) ? static_cast<float>(sumCx / sumCw) : estCityX;
+    float myCity = (cityBlobCnt >= 8 && sumCw > 1.0) ? static_cast<float>(sumCy / sumCw) : estCityY;
+
+    // Stima il colore naturale del cielo notturno nell'anello esterno [2.3*R .. 3.2*R]
+    std::vector<int> skyRList, skyGList, skyBList;
+    float rOuter1 = std::max(rCity * 2.4f, 45.0f);
+    float rOuter2 = rOuter1 + std::max(rCity * 0.9f, 30.0f);
+    for (int y = std::max(0, static_cast<int>(myCity - rOuter2));
+         y < std::min(h, static_cast<int>(myCity + rOuter2)); y += 4) {
+        const uint32_t *cRow = &city[static_cast<size_t>(y) * w];
+        for (int x = std::max(0, static_cast<int>(mxCity - rOuter2));
+             x < std::min(w, static_cast<int>(mxCity + rOuter2)); x += 4) {
+            float d = std::hypot(x - mxCity, y - myCity);
+            if (d >= rOuter1 && d <= rOuter2) {
+                uint32_t p = cRow[x];
+                skyRList.push_back(static_cast<int>(p & 0xFFu));
+                skyGList.push_back(static_cast<int>((p >> 8) & 0xFFu));
+                skyBList.push_back(static_cast<int>((p >> 16) & 0xFFu));
+            }
+        }
+    }
+    float skyR = 14.0f, skyG = 18.0f, skyB = 28.0f;
+    if (skyRList.size() >= 16) {
+        size_t p30 = (skyRList.size() * 30) / 100;
+        std::nth_element(skyRList.begin(), skyRList.begin() + p30, skyRList.end());
+        std::nth_element(skyGList.begin(), skyGList.begin() + p30, skyGList.end());
+        std::nth_element(skyBList.begin(), skyBList.begin() + p30, skyBList.end());
+        skyR = static_cast<float>(skyRList[p30]);
+        skyG = static_cast<float>(skyGList[p30]);
+        skyB = static_cast<float>(skyBList[p30]);
+    }
+    float skyLum = 0.299f * skyR + 0.587f * skyG + 0.114f * skyB;
+
+    LOGI("Moon+City fusion: moon=(%.1f,%.1f) R=%.1f -> city=(%.1f,%.1f) sky=(%.0f,%.0f,%.0f)",
+         mxMoon, myMoon, rMoon, mxCity, myCity, skyR, skyG, skyB);
+
+    // 3. Composizione pulita con micro-contrasto crateri + attenuazione alone bianco nel cielo
+    float blendRadius = std::max(rCity * 2.25f, rCity + 36.0f);
+
+    parallelFor(h, [&](int ys, int ye) {
+        for (int y = ys; y < ye; ++y) {
+            size_t row = static_cast<size_t>(y) * w;
+            const uint32_t *cRow = &city[row];
+            uint32_t *oRow = &out[row];
+            for (int x = 0; x < w; ++x) {
+                float dxC = static_cast<float>(x) - mxCity;
+                float dyC = static_cast<float>(y) - myCity;
+                float d = std::hypot(dxC, dyC);
+
+                if (d > blendRadius) {
+                    oRow[x] = cRow[x];
+                    continue;
+                }
+
+                // Coordinate corrispondenti in moonBitmap
+                float sx = mxMoon + dxC * scaleX;
+                float sy = myMoon + dyC * scaleY;
+
+                uint32_t cp = cRow[x];
+                float cr = static_cast<float>(cp & 0xFFu);
+                float cg = static_cast<float>((cp >> 8) & 0xFFu);
+                float cb = static_cast<float>((cp >> 16) & 0xFFu);
+                float cLum = 0.299f * cr + 0.587f * cg + 0.114f * cb;
+
+                // Campiona la Luna con bilinear + leggero micro-contrasto crateri
+                float mr = 0.0f, mg = 0.0f, mb = 0.0f, mLum = 0.0f;
+                if (sx >= 1.0f && sx < mw - 2.0f && sy >= 1.0f && sy < mh - 2.0f) {
+                    int x0 = static_cast<int>(sx);
+                    int y0 = static_cast<int>(sy);
+                    float fx = sx - x0, fy = sy - y0;
+                    auto sampleM = [&](int px, int py, float &or_, float &og_, float &ob_) {
+                        uint32_t p = moon[static_cast<size_t>(py) * mw + px];
+                        or_ = static_cast<float>(p & 0xFFu);
+                        og_ = static_cast<float>((p >> 8) & 0xFFu);
+                        ob_ = static_cast<float>((p >> 16) & 0xFFu);
+                    };
+                    float r00, g00, b00, r10, g10, b10, r01, g01, b01, r11, g11, b11;
+                    sampleM(x0, y0, r00, g00, b00);
+                    sampleM(x0 + 1, y0, r10, g10, b10);
+                    sampleM(x0, y0 + 1, r01, g01, b01);
+                    sampleM(x0 + 1, y0 + 1, r11, g11, b11);
+                    float w00 = (1.0f - fx) * (1.0f - fy), w10 = fx * (1.0f - fy);
+                    float w01 = (1.0f - fx) * fy, w11 = fx * fy;
+                    mr = r00 * w00 + r10 * w10 + r01 * w01 + r11 * w11;
+                    mg = g00 * w00 + g10 * w10 + g01 * w01 + g11 * w11;
+                    mb = b00 * w00 + b10 * w10 + b01 * w01 + b11 * w11;
+                    mLum = 0.299f * mr + 0.587f * mg + 0.114f * mb;
+
+                    // Micro-contrasto crateri lunari (Unsharp Mask locale 3x3 dentro la Luna!)
+                    if (mLum > 20.0f) {
+                        int nl = (lumOf(moon[static_cast<size_t>(y0 - 1) * mw + x0]) +
+                                  lumOf(moon[static_cast<size_t>(y0 + 1) * mw + x0]) +
+                                  lumOf(moon[static_cast<size_t>(y0) * mw + (x0 - 1)]) +
+                                  lumOf(moon[static_cast<size_t>(y0) * mw + (x0 + 1)])) >> 2;
+                        float detail = clampf((mLum - static_cast<float>(nl)) * 0.75f, -26.0f, 26.0f);
+                        mr = clampf(mr + detail, 0.0f, 255.0f);
+                        mg = clampf(mg + detail, 0.0f, 255.0f);
+                        mb = clampf(mb + detail, 0.0f, 255.0f);
+                    }
+                }
+
+                // 3a. Riduce l'alone bianco bruciato intorno alla Luna nel cielo della città (mantiene un leggero bagliore naturale!)
+                float haloMask = clampf(1.0f - (d - rCity * 0.85f) / (blendRadius - rCity * 0.85f), 0.0f, 1.0f);
+                haloMask = haloMask * haloMask;
+                float naturalGlow = 26.0f * clampf(1.0f - (d - rCity) / (rCity * 1.15f + 1.0f), 0.0f, 1.0f);
+                float targetR = skyR + naturalGlow * 0.95f;
+                float targetG = skyG + naturalGlow * 0.98f;
+                float targetB = skyB + naturalGlow * 1.05f;
+                // Solo se il pixel della città è più chiaro del bagliore naturale (cioè alone bruciato), lo attenua!
+                float cleanR = (cLum > skyLum + naturalGlow + 12.0f) ? (cr * (1.0f - haloMask * 0.88f) + targetR * (haloMask * 0.88f)) : cr;
+                float cleanG = (cLum > skyLum + naturalGlow + 12.0f) ? (cg * (1.0f - haloMask * 0.88f) + targetG * (haloMask * 0.88f)) : cg;
+                float cleanB = (cLum > skyLum + naturalGlow + 12.0f) ? (cb * (1.0f - haloMask * 0.88f) + targetB * (haloMask * 0.88f)) : cb;
+
+                // 3b. Inserisce la Luna reale nitida con transizione morbida sul bordo del disco lunare!
+                float moonAlpha = (d <= rCity * 1.45f) ? clampf((mLum - 14.0f) / 26.0f, 0.0f, 1.0f) : 0.0f;
+                float fr = cleanR * (1.0f - moonAlpha) + mr * moonAlpha;
+                float fg = cleanG * (1.0f - moonAlpha) + mg * moonAlpha;
+                float fb = cleanB * (1.0f - moonAlpha) + mb * moonAlpha;
+
+                uint8_t R = clampU8(fr);
+                uint8_t G = clampU8(fg);
+                uint8_t B = clampU8(fb);
+                oRow[x] = (0xFFu << 24) | (static_cast<uint32_t>(B) << 16) |
+                          (static_cast<uint32_t>(G) << 8) | static_cast<uint32_t>(R);
+            }
+        }
+    });
+
+    AndroidBitmap_unlockPixels(env, outBitmap);
+    AndroidBitmap_unlockPixels(env, moonBitmap);
+    AndroidBitmap_unlockPixels(env, cityBitmap);
     return JNI_TRUE;
 }
 

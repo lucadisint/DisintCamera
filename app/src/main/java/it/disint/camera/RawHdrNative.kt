@@ -32,7 +32,7 @@ object RawHdrNative {
         digitalGain: Float,
         hdrStrength: Float,
         detailStrength: Float,
-        warmth: Float,
+        colorProfile: Int,
         iso: Int,
         outBitmap: Bitmap
     ): Int

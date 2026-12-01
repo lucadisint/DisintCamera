@@ -41,6 +41,7 @@ enum class CaptureMode(val label: String, val desc: String) {
     HDR3("HDR 3", "RAW 12-bit 6× HDR+ (ISO max 400)"),
     HDR5("HDR 5", "RAW 12-bit 8× HDR+ Estremo (ISO max 640)"),
     NIGHT("NOTTE", "RAW 12-bit 8× Notte Lineare (ISO max 800)"),
+    MOON("LUNA", "Luna nitida + Città illuminata (2 esposizioni)"),
     PRO("PRO", "Samsung Auto AI / JPG 100% (0.6×–10×)")
 }
 
@@ -528,7 +529,7 @@ class CameraController(
     suspend fun captureProPhoto(
         mode: CaptureMode,
         detailStrength: Float,
-        warmth: Float,
+        colorProfile: Int,
         timerSeconds: Int,
         deviceOrientationDeg: Int,
         saveDng: Boolean = false,
@@ -544,6 +545,20 @@ class CameraController(
         val isMain1x = abs(currentZoom - 1.0f) < 0.15f
 
         try {
+            // MODALITÀ DEDICATA 🌙 LUNA: Doppia esposizione reale (Città Notte + 3 micro-esposizioni Luna a ISO 100!)
+            if (mode == CaptureMode.MOON) {
+                return@withContext captureMoonOverCity(
+                    device = device,
+                    detailStrength = detailStrength,
+                    colorProfile = colorProfile,
+                    timerSeconds = timerSeconds,
+                    deviceOrientationDeg = deviceOrientationDeg,
+                    jpegRotation = jpegRotation,
+                    t0 = t0,
+                    onStep = onStep
+                )
+            }
+
             // PERCORSO 1 (CORE v3.0): VERO MOTORE RAW 12-BIT MULTI-FRAME LINEARE STILE GCAM HDR+!
             // Attivo su 1x per HDR 3 (6 frame), HDR 5 (8 frame) e NOTTE (8 frame), oppure se l'utente ha attivato DNG!
             val wantRawHdr = isMain1x && rawSurfaceBound && supportsManualSensor &&
@@ -554,7 +569,7 @@ class CameraController(
                     device = device,
                     mode = mode,
                     detailStrength = detailStrength,
-                    warmth = warmth,
+                    colorProfile = colorProfile,
                     timerSeconds = timerSeconds,
                     deviceOrientationDeg = deviceOrientationDeg,
                     saveDng = saveDng,
@@ -574,7 +589,7 @@ class CameraController(
                         mode = mode,
                         engineLabel = extLabel,
                         detailStrength = detailStrength,
-                        warmth = warmth,
+                        colorProfile = colorProfile,
                         fallbackExpNs = lastExposureNs,
                         fallbackIso = lastIso,
                         t0 = t0,
@@ -588,9 +603,278 @@ class CameraController(
             val (jpegBytes, shotExp, shotIso) = captureSingleStillJpeg(device, jpegRotation)
                 ?: throw IllegalStateException("Sensore occupato, riprova lo scatto")
             val zLbl = if (currentZoom < 1f) String.format(Locale.US, "%.1f×", currentZoom) else "${currentZoom.toInt()}×"
-            finalizeSingleJpeg(jpegBytes, mode, "${mode.label} $zLbl", detailStrength, warmth, shotExp, shotIso, t0, onStep)
+            finalizeSingleJpeg(jpegBytes, mode, "${mode.label} $zLbl", detailStrength, colorProfile, shotExp, shotIso, t0, onStep)
         } finally {
             isCapturing = false
+            updatePreviewRequest()
+        }
+    }
+
+    /**
+     * MODALITÀ 🌙 LUNA + CITTÀ ILLUMINATA (Doppia Esposizione Reale in 1 tocco):
+     * 1. Cattura la città illuminata (RAW 12-bit 8x Notte su 1x, oppure Samsung AI su 3x/10x).
+     * 2. Scatta 3 micro-esposizioni rapidissime a ISO 100 sulla Luna (regola Looney-11) e seleziona
+     *    automaticamente quella con i crateri meglio esposti (funziona con Luna piena, mezza o falce!).
+     * 3. Fonde in C++ allineando il centroide della Luna, esaltando i crateri e lasciando la città intatta!
+     */
+    private fun captureMoonOverCity(
+        device: CameraDevice,
+        detailStrength: Float,
+        colorProfile: Int,
+        timerSeconds: Int,
+        deviceOrientationDeg: Int,
+        jpegRotation: Int,
+        t0: Long,
+        onStep: (String) -> Unit
+    ): SavedPhotoResult {
+        val isMain1x = abs(currentZoom - 1.0f) < 0.15f
+
+        // 1. Cattura la base CITTÀ ILLUMINATA (alta qualità notturna!)
+        var cityBmp: Bitmap? = null
+        var cityIso = lastIso
+        var cityExp = lastExposureNs
+
+        if (isMain1x && rawSurfaceBound && supportsManualSensor) {
+            onStep("🌙 Passo 1/3: Città illuminata (RAW 12-bit 8×)…")
+            val rawPair = captureRaw12ToBitmapOnly(
+                device = device,
+                mode = CaptureMode.NIGHT,
+                detailStrength = detailStrength,
+                colorProfile = colorProfile,
+                timerSeconds = timerSeconds,
+                deviceOrientationDeg = deviceOrientationDeg,
+                onStep = onStep
+            )
+            cityBmp = rawPair.first
+            cityExp = rawPair.second
+            cityIso = rawPair.third
+        } else {
+            onStep("🌙 Passo 1/3: Città illuminata (Samsung AI)…")
+            val extJpeg = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && supportsExtAuto && (isMain1x || extAutoSupportsZoom)) {
+                captureViaSamsungAutoExtension(device, jpegRotation, "🌙 Città AI", onStep)
+            } else null
+            val bytes = extJpeg ?: captureSingleStillJpeg(device, jpegRotation)?.first
+                ?: throw IllegalStateException("Sensore occupato, riprova")
+            val ex = extractExifSummary(bytes, lastExposureNs, lastIso)
+            cityExp = ex.expNs
+            cityIso = ex.iso
+            cityBmp = decodeUprightBitmap(bytes)
+        }
+
+        val cBmp = cityBmp ?: throw IllegalStateException("Errore cattura città")
+
+        // 2. Cattura 3 micro-esposizioni rapidissime sulla LUNA (ISO 100, tempi Looney-11 in base all'apertura lente!)
+        val moonShuttersNs = when {
+            currentZoom >= 8f -> listOf(4_000_000L, 9_000_000L, 18_000_000L)  // 10x f/4.9: 1/250, 1/110, 1/55s
+            currentZoom >= 2.5f -> listOf(1_600_000L, 4_000_000L, 9_000_000L) // 3x f/2.4:  1/625, 1/250, 1/110s
+            else -> listOf(1_000_000L, 2_800_000L, 7_000_000L)                // 1x f/1.7:  1/1000, 1/350, 1/140s
+        }
+
+        var bestMoonBmp: Bitmap? = null
+        var bestMoonScore = Float.MAX_VALUE
+        var bestMoonShutter = moonShuttersNs[1]
+
+        for ((idx, shNs) in moonShuttersNs.withIndex()) {
+            onStep("🌙 Passo 2/3: Scatto crateri Luna ${idx + 1}/3 (${formatShutter(shNs)})…")
+            val mBytes = captureManualStillJpeg(device, expNs = shNs, iso = 100, jpegRotation = jpegRotation) ?: continue
+            val mBmp = decodeUprightBitmap(mBytes) ?: continue
+            val peakLum = measureBrightPeakLuminance(mBmp)
+            // Picco ideale sul disco lunare ~205/255: crateri nitidissimi senza clipping a 255!
+            val score = abs(peakLum - 205f) + if (peakLum >= 250f) 45f else 0f
+            if (score < bestMoonScore && peakLum > 35f) {
+                bestMoonBmp?.recycle()
+                bestMoonBmp = mBmp
+                bestMoonScore = score
+                bestMoonShutter = shNs
+            } else {
+                mBmp.recycle()
+            }
+        }
+
+        val finalBmp = if (bestMoonBmp != null) {
+            onStep("🌙 Passo 3/3: Fusione crateri Luna + Città in C++…")
+            val outBmp = Bitmap.createBitmap(cBmp.width, cBmp.height, Bitmap.Config.ARGB_8888)
+            val ok = HdrNative.fuseMoonAndCity(cBmp, bestMoonBmp, outBmp)
+            bestMoonBmp.recycle()
+            if (ok) {
+                cBmp.recycle()
+                outBmp
+            } else {
+                outBmp.recycle()
+                cBmp
+            }
+        } else {
+            cBmp
+        }
+
+        onStep("Salvataggio JPG Qualità 100% in Galleria…")
+        val uri = saveBitmapJpegMaxQuality(finalBmp, mode, cityExp, cityIso)
+        val thumb = Bitmap.createScaledBitmap(finalBmp, 160, (160f * finalBmp.height / finalBmp.width).toInt().coerceAtLeast(120), true)
+        finalBmp.recycle()
+
+        val elapsed = (System.currentTimeMillis() - t0) / 1000.0
+        val moonTag = if (bestMoonScore < Float.MAX_VALUE) "Luna ${formatShutter(bestMoonShutter)}" else "solo Città"
+        val summary = String.format(Locale.ITALY, "✓ 🌙 LUNA (%s + Città ISO %d) %.1fs", moonTag, cityIso, elapsed)
+        return SavedPhotoResult(uri, thumb, summary)
+    }
+
+    private fun captureManualStillJpeg(device: CameraDevice, expNs: Long, iso: Int, jpegRotation: Int): ByteArray? {
+        val session = captureSession ?: return null
+        val jr = jpegReader ?: return null
+        val req = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+            addTarget(jr.surface)
+            set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+            set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+            set(CaptureRequest.SENSOR_EXPOSURE_TIME, expNs.coerceIn(expTimeRange.lower, expTimeRange.upper))
+            set(CaptureRequest.SENSOR_SENSITIVITY, iso.coerceIn(isoRange.lower, isoRange.upper))
+            set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_DAYLIGHT) // Luna illuminata dal Sole!
+            set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                set(CaptureRequest.CONTROL_ENABLE_ZSL, false)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                set(CaptureRequest.CONTROL_ZOOM_RATIO, currentZoom.coerceIn(zoomRange.lower, zoomRange.upper))
+            }
+            if (supportsOis) {
+                set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
+            }
+            set(CaptureRequest.JPEG_QUALITY, 100.toByte())
+            set(CaptureRequest.JPEG_ORIENTATION, jpegRotation)
+        }.build()
+
+        pendingJpegBytes = null
+        val latch = CountDownLatch(1)
+        jpegLatch = latch
+        session.capture(req, null, bgHandler)
+        latch.await(3000, TimeUnit.MILLISECONDS)
+        jpegLatch = null
+        return pendingJpegBytes
+    }
+
+    private fun measureBrightPeakLuminance(bmp: Bitmap): Float {
+        val w = bmp.width
+        val h = bmp.height
+        val step = 8
+        val hist = IntArray(256)
+        var brightTotal = 0
+        for (y in 0 until (h * 85) / 100 step step) {
+            for (x in 0 until w step step) {
+                val c = bmp.getPixel(x, y)
+                val r = (c shr 16) and 0xFF
+                val g = (c shr 8) and 0xFF
+                val b = c and 0xFF
+                val lum = (77 * r + 150 * g + 29 * b) shr 8
+                if (lum > 30) {
+                    hist[lum]++
+                    brightTotal++
+                }
+            }
+        }
+        if (brightTotal < 4) return 0f
+        // Prende il 92° percentile dei pixel luminosi della Luna (ignora singoli hot pixel!)
+        val target = (brightTotal * 92) / 100
+        var acc = 0
+        for (v in 31..255) {
+            acc += hist[v]
+            if (acc >= target) return v.toFloat()
+        }
+        return 255f
+    }
+
+    private fun captureRaw12ToBitmapOnly(
+        device: CameraDevice,
+        mode: CaptureMode,
+        detailStrength: Float,
+        colorProfile: Int,
+        timerSeconds: Int,
+        deviceOrientationDeg: Int,
+        onStep: (String) -> Unit
+    ): Triple<Bitmap, Long, Int> {
+        val session = captureSession ?: throw IllegalStateException("Sessione non pronta")
+        val rr = rawReader ?: throw IllegalStateException("RAW reader non pronto")
+        val chars = characteristics ?: throw IllegalStateException("Caratteristiche non pronte")
+
+        val frameCount = 8
+        val maxIsoCap = 800.coerceIn(isoRange.lower, isoRange.upper)
+        val maxShutterMs = if (timerSeconds > 0) 280L else 75L
+        val sceneProduct = lastExposureNs.toDouble() * lastIso.toDouble() * (lastPostRawBoost / 100.0)
+        val maxExpNs = (maxShutterMs * 1_000_000L).coerceAtMost(expTimeRange.upper)
+        val minExpNs = expTimeRange.lower
+
+        var chosenIso = isoRange.lower.coerceAtLeast(50)
+        var chosenExpNs = (sceneProduct / chosenIso).toLong()
+        if (chosenExpNs > maxExpNs) {
+            chosenExpNs = maxExpNs
+            chosenIso = (sceneProduct / chosenExpNs).roundToInt().coerceIn(isoRange.lower, maxIsoCap)
+        } else if (chosenExpNs < minExpNs) {
+            chosenExpNs = minExpNs
+        }
+        chosenExpNs = chosenExpNs.coerceIn(minExpNs, maxExpNs)
+        val digitalGain = (sceneProduct / (chosenExpNs.toDouble() * chosenIso.toDouble()).coerceAtLeast(1.0)).toFloat().coerceIn(1.0f, 5.5f)
+
+        val sessionPtr = RawHdrNative.createRawSession(rawSize.width, rawSize.height, cfaPattern)
+        activeRawSessionPtr = sessionPtr
+        rawExpectedFrames = frameCount
+        rawReceivedFrames = 0
+        keepFirstRawForDng = false
+        val burstLatch = CountDownLatch(frameCount)
+        rawBurstLatch = burstLatch
+
+        try {
+            val lockedFocusDist = lastFocusDistance
+            try { session.stopRepeating() } catch (_: Exception) {}
+            Thread.sleep(25L)
+
+            val requests = mutableListOf<CaptureRequest>()
+            for (k in 0 until frameCount) {
+                val req = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                    addTarget(rr.surface)
+                    set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                    set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+                    set(CaptureRequest.SENSOR_EXPOSURE_TIME, chosenExpNs)
+                    set(CaptureRequest.SENSOR_SENSITIVITY, chosenIso)
+                    set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+                    set(CaptureRequest.CONTROL_AWB_LOCK, true)
+                    set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON)
+                    set(CaptureRequest.HOT_PIXEL_MODE, CaptureRequest.HOT_PIXEL_MODE_HIGH_QUALITY)
+                    if (supportsManualFocus && lockedFocusDist >= 0f) {
+                        set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+                        set(CaptureRequest.LENS_FOCUS_DISTANCE, lockedFocusDist)
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) set(CaptureRequest.CONTROL_ENABLE_ZSL, false)
+                    if (supportsOis) set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
+                }.build()
+                requests.add(req)
+            }
+
+            session.captureBurst(requests, object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureCompleted(s: CameraCaptureSession, r: CaptureRequest, res: TotalCaptureResult) {
+                    updateRawMetadataFromResult(res)
+                }
+            }, bgHandler)
+            burstLatch.await(6000, TimeUnit.MILLISECONDS)
+
+            if (rawReceivedFrames == 0) throw IllegalStateException("Nessun frame RAW città ricevuto")
+            val wb = liveNeutralWb.copyOf()
+            val ccm = computeCamToSrgbMatrix(chars, wb)
+            val rawBmp = Bitmap.createBitmap(rawSize.width, rawSize.height, Bitmap.Config.ARGB_8888)
+            val used = RawHdrNative.processRawToBitmap(sessionPtr, wb, ccm, digitalGain, 0.85f, detailStrength, colorProfile, chosenIso, rawBmp)
+            if (used <= 0) {
+                rawBmp.recycle()
+                throw IllegalStateException("Errore sviluppo RAW città")
+            }
+            val rotation = (sensorOrientation + deviceOrientationDeg) % 360
+            val finalBmp = if (rotation != 0) {
+                val m = Matrix().apply { postRotate(rotation.toFloat()) }
+                val rot = Bitmap.createBitmap(rawBmp, 0, 0, rawBmp.width, rawBmp.height, m, true)
+                rawBmp.recycle()
+                rot
+            } else rawBmp
+            return Triple(finalBmp, chosenExpNs, chosenIso)
+        } finally {
+            activeRawSessionPtr = 0L
+            rawBurstLatch = null
+            RawHdrNative.releaseRawSession(sessionPtr)
             updatePreviewRequest()
         }
     }
@@ -607,7 +891,7 @@ class CameraController(
         device: CameraDevice,
         mode: CaptureMode,
         detailStrength: Float,
-        warmth: Float,
+        colorProfile: Int,
         timerSeconds: Int,
         deviceOrientationDeg: Int,
         saveDng: Boolean,
@@ -619,14 +903,14 @@ class CameraController(
         val chars = characteristics ?: throw IllegalStateException("Caratteristiche non pronte")
 
         val frameCount = when (mode) {
-            CaptureMode.HDR5, CaptureMode.NIGHT -> 8
+            CaptureMode.HDR5, CaptureMode.NIGHT, CaptureMode.MOON -> 8
             CaptureMode.HDR3 -> 6
             CaptureMode.PRO -> 4
         }
 
         // ISO MASSIMO CAPPATO (addio ISO 3341 / 14225!!) + tempo massimo sicuro con OIS S23 Ultra
         val maxIsoCap = when (mode) {
-            CaptureMode.NIGHT -> 800
+            CaptureMode.NIGHT, CaptureMode.MOON -> 800
             CaptureMode.HDR5 -> 640
             else -> 400
         }.coerceIn(isoRange.lower, isoRange.upper)
@@ -634,7 +918,7 @@ class CameraController(
         val maxShutterMs = when {
             timerSeconds > 0 && mode == CaptureMode.NIGHT -> 300L
             timerSeconds > 0 -> 200L
-            mode == CaptureMode.NIGHT -> 75L  // ~1/13s con OIS
+            mode == CaptureMode.NIGHT || mode == CaptureMode.MOON -> 75L  // ~1/13s con OIS
             mode == CaptureMode.HDR5 -> 62L   // ~1/16s con OIS
             else -> 55L                       // ~1/18s con OIS
         }
@@ -643,7 +927,7 @@ class CameraController(
         val highlightProtectEv = when (mode) {
             CaptureMode.HDR5 -> -0.85
             CaptureMode.HDR3 -> -0.60
-            CaptureMode.NIGHT -> -0.20
+            CaptureMode.NIGHT, CaptureMode.MOON -> -0.20
             CaptureMode.PRO -> -0.30
         }
 
@@ -750,7 +1034,7 @@ class CameraController(
             val ccm = computeCamToSrgbMatrix(chars, wb)
             val hdrStrength = when (mode) {
                 CaptureMode.HDR5 -> 0.95f
-                CaptureMode.NIGHT -> 0.85f
+                CaptureMode.NIGHT, CaptureMode.MOON -> 0.85f
                 CaptureMode.HDR3 -> 0.72f
                 CaptureMode.PRO -> 0.35f
             }
@@ -764,7 +1048,7 @@ class CameraController(
                 digitalGain,
                 hdrStrength,
                 detailStrength,
-                warmth,
+                colorProfile,
                 chosenIso,
                 rawBmp
             )
@@ -1072,7 +1356,7 @@ class CameraController(
         mode: CaptureMode,
         engineLabel: String,
         detailStrength: Float,
-        warmth: Float,
+        colorProfile: Int,
         fallbackExpNs: Long,
         fallbackIso: Int,
         t0: Long,
@@ -1082,7 +1366,7 @@ class CameraController(
         val realIso = realExif.iso
         val realExpNs = realExif.expNs
         val shutterStr = formatShutter(realExpNs)
-        val needsFinishing = warmth > 0.05f || detailStrength > 0.25f
+        val needsFinishing = colorProfile != 0 || detailStrength > 0.25f
 
         if (!needsFinishing) {
             onStep("Salvataggio JPG 100% originale in Galleria…")
@@ -1102,7 +1386,7 @@ class CameraController(
             bmp.recycle()
 
             val subtleDetail = ((detailStrength - 0.15f).coerceAtLeast(0f)) * 0.50f
-            HdrNative.processToBitmap(sessionPtr, HdrNative.MODE_PRO_SINGLE, subtleDetail, warmth, realIso, outBmp)
+            HdrNative.processToBitmap(sessionPtr, HdrNative.MODE_PRO_SINGLE, subtleDetail, colorProfile, realIso, outBmp)
 
             onStep("Salvataggio JPG Qualità 100% in Galleria…")
             val uri = saveBitmapJpegMaxQuality(outBmp, mode, realExpNs, realIso, realExif)

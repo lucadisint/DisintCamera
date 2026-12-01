@@ -9,10 +9,12 @@ import kotlin.math.min
 
 enum class SceneKind(val label: String, val icon: String) {
     SUNSET("Alba / Tramonto", "🌅"),
+    SEA("Mare / Lago", "🌊"),
+    MOUNTAIN("Montagna / Natura", "⛰"),
     BACKLIGHT("Controluce Estremo", "☀"),
     NIGHT_CITY("Città di Notte", "🌃"),
     LOW_LIGHT("Scena Scura", "🌙"),
-    HDR_LANDSCAPE("Paesaggio HDR", "⛰"),
+    HDR_LANDSCAPE("Paesaggio HDR", "🏞"),
     BALANCED("Luce Bilanciata", "✨")
 }
 
@@ -78,6 +80,9 @@ class SceneAnalyzer {
         var brightCnt = 0
         var warmSkyCnt = 0
         var skyPixCnt = 0
+        var blueWaterCnt = 0
+        var waterPixCnt = 0
+        var greenNatureCnt = 0
         var topLumSum = 0L
         var topCnt = 0
         var botLumSum = 0L
@@ -85,6 +90,7 @@ class SceneAnalyzer {
         var nightPointCnt = 0
 
         val skyRowLimit = (h * 55) / 100
+        val waterRowStart = (h * 45) / 100
         val topThird = h / 3
         val botThird = (h * 2) / 3
 
@@ -106,10 +112,20 @@ class SceneAnalyzer {
 
                 if (y < skyRowLimit) {
                     skyPixCnt++
-                    // Toni caldi tipici di alba/tramonto (oro, arancio, rosso caldo nel cielo)
                     if (r > g + 16 && r > b + 34 && lum in 55..245) {
                         warmSkyCnt++
                     }
+                }
+                if (y >= waterRowStart) {
+                    waterPixCnt++
+                    // Acqua blu/turchese tipica di mare/lago
+                    if (b > r + 16 && b >= g - 8 && lum in 40..230) {
+                        blueWaterCnt++
+                    }
+                }
+                // Verde natura/montagna/pini
+                if (g > r + 10 && g > b + 12 && lum in 35..210) {
+                    greenNatureCnt++
                 }
                 if (y < topThird) {
                     topLumSum += lum
@@ -145,6 +161,8 @@ class SceneAnalyzer {
         val darkPct = (darkCnt * 100f) / nPix
         val brightPct = (brightCnt * 100f) / nPix
         val warmSkyPct = (warmSkyCnt * 100f) / skyPixCnt.coerceAtLeast(1)
+        val blueWaterPct = (blueWaterCnt * 100f) / waterPixCnt.coerceAtLeast(1)
+        val greenNaturePct = (greenNatureCnt * 100f) / nPix
         val topMean = topLumSum.toFloat() / topCnt.coerceAtLeast(1)
         val botMean = botLumSum.toFloat() / botCnt.coerceAtLeast(1)
 
@@ -201,6 +219,8 @@ class SceneAnalyzer {
             isDarkScene && (nightLightsPct > 0.18f || brightPct > 1.2f) -> SceneKind.NIGHT_CITY
             isDarkScene -> SceneKind.LOW_LIGHT
             warmSkyPct > 8.5f && (topMean > botMean + 12f || warmSkyPct > 15f) -> SceneKind.SUNSET
+            blueWaterPct > 22f && topMean > 95f -> SceneKind.SEA
+            greenNaturePct > 18f && topMean > 80f -> SceneKind.MOUNTAIN
             (clipPct > 2.8f && darkPct > 16f) || dynamicSpread > 205 -> SceneKind.BACKLIGHT
             dynamicSpread > 155 || abs(topMean - botMean) > 48f -> SceneKind.HDR_LANDSCAPE
             else -> SceneKind.BALANCED
@@ -232,6 +252,18 @@ class SceneAnalyzer {
                 recWarmth = if (warmSkyPct > 22f) 1 else 2 // Tramonto o Caldo+
                 recDetail = 1 // Nitido
                 recEv = if (clipPct > 2.5f) -0.3f else 0.0f
+            }
+            SceneKind.SEA -> {
+                recMode = CaptureMode.HDR3
+                recWarmth = 3 // Mare (polarizzatore CPL)
+                recDetail = 1 // Nitido
+                recEv = if (clipPct > 3.0f) -0.3f else 0.0f
+            }
+            SceneKind.MOUNTAIN -> {
+                recMode = CaptureMode.HDR3
+                recWarmth = 4 // Montagna (dehaze alpino)
+                recDetail = 2 // Ultra: creste e boschi incisivi!
+                recEv = if (clipPct > 3.0f) -0.3f else 0.0f
             }
             SceneKind.BACKLIGHT -> {
                 recMode = CaptureMode.HDR5

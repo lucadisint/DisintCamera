@@ -115,16 +115,18 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             overlayView.invalidate()
             refreshTopChips()
         }
-        warmthBtn = makeTopChip("☀ Tram.") {
+        warmthBtn = makeTopChip("🌅 Tram.") {
             manualStyleOverride = true
-            warmthLevel = (warmthLevel + 1) % 3
+            warmthLevel = (warmthLevel + 1) % 5
             refreshTopChips()
             val msg = when (warmthLevel) {
-                0 -> "Colore Neutro: toni fedeli senza tinta calda"
-                1 -> "Colore Tramonto: toni leggermente caldi (anteprima + foto)"
-                else -> "Colore Caldo+: esalta oro e rossi di albe/tramonti"
+                0 -> "Colore Neutro: toni fedeli naturali"
+                1 -> "🌅 Tramonto: toni dorati caldi per albe e tramonti"
+                2 -> "🔥 Caldo+: oro e rossi intensi per cieli drammatici"
+                3 -> "🌊 Mare (CPL): abbatte riflessi sull'acqua, azzurri e turchesi limpidi"
+                else -> "⛰ Montagna (Dehaze): taglia foschia lontana, verdi alpini e rocce nitide"
             }
-            showBanner(msg, autoHideMs = 2200L)
+            showBanner(msg, autoHideMs = 2600L)
         }
         detailBtn = makeTopChip("✦ Nitido") {
             manualStyleOverride = true
@@ -493,12 +495,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     }
                 }
                 val detail = when (detailLevel) { 0 -> 0.15f; 2 -> 0.72f; else -> 0.42f }
-                val warmth = when (warmthLevel) { 0 -> 0.0f; 2 -> 0.85f; else -> 0.40f }
 
                 val res = cameraController.captureProPhoto(
                     mode = selectedMode,
                     detailStrength = detail,
-                    warmth = warmth,
+                    colorProfile = warmthLevel,
                     timerSeconds = timerSeconds,
                     deviceOrientationDeg = deviceOrientationDeg,
                     saveDng = saveBrackets,
@@ -539,9 +540,15 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         gridBtn.text = if (overlayView.showGrid) "⊞ Grid" else "⊞ Off"
         styleTopChip(gridBtn, overlayView.showGrid)
 
-        warmthBtn.text = when (warmthLevel) { 0 -> "☀ Neutro"; 2 -> "☀ Caldo+"; else -> "☀ Tram." }
+        warmthBtn.text = when (warmthLevel) {
+            0 -> "☀ Neutro"
+            1 -> "🌅 Tram."
+            2 -> "🔥 Caldo+"
+            3 -> "🌊 Mare"
+            else -> "⛰ Mont."
+        }
         styleTopChip(warmthBtn, warmthLevel > 0)
-        overlayView.warmthPreviewAlpha = when (warmthLevel) { 0 -> 0; 2 -> 28; else -> 14 }
+        overlayView.colorProfilePreview = warmthLevel
         overlayView.invalidate()
 
         detailBtn.text = when (detailLevel) { 0 -> "✦ Morb."; 2 -> "✦ Ultra"; else -> "✦ Nitido" }
@@ -600,12 +607,12 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         modeRow.addView(TextView(this).apply {
             text = "★ AUTO"
             gravity = Gravity.CENTER
-            textSize = 11.5f
+            textSize = 10.5f
             maxLines = 1
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(if (isAutoBestMode) Color.parseColor("#0A101D") else Color.parseColor("#FBBF24"))
-            background = if (isAutoBestMode) pillBg("#FBBF24", "#FBBF24", 18) else pillBg("#1C1A10", "#6B5314", 18)
-            setPadding(dp(4), dp(7), dp(4), dp(7))
+            background = if (isAutoBestMode) pillBg("#FBBF24", "#FBBF24", 16) else pillBg("#1C1A10", "#6B5314", 16)
+            setPadding(dp(3), dp(7), dp(3), dp(7))
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.15f).apply {
                 setMargins(dp(2), 0, dp(2), 0)
             }
@@ -622,18 +629,31 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             }
         })
 
-        // 2. Modalità manuali (HDR 3 | HDR 5 | NOTTE | PRO)
+        // 2. Modalità manuali (HDR 3 | HDR 5 | NOTTE | LUNA | PRO)
         CaptureMode.values().forEach { m ->
             val active = !isAutoBestMode && m == selectedMode
+            val isMoon = m == CaptureMode.MOON
             modeRow.addView(TextView(this).apply {
-                text = m.label
+                text = if (isMoon) "🌙LUNA" else m.label
                 gravity = Gravity.CENTER
-                textSize = 11.5f
+                textSize = 10.5f
                 maxLines = 1
                 typeface = Typeface.DEFAULT_BOLD
-                setTextColor(if (active) Color.parseColor("#052E16") else Color.parseColor("#CBD5E1"))
-                background = if (active) pillBg("#34D399", "#34D399", 18) else pillBg("#141C2E", "#26334D", 18)
-                setPadding(dp(4), dp(7), dp(4), dp(7))
+                setTextColor(
+                    when {
+                        active && isMoon -> Color.parseColor("#0A101D")
+                        active -> Color.parseColor("#052E16")
+                        isMoon -> Color.parseColor("#93C5FD")
+                        else -> Color.parseColor("#CBD5E1")
+                    }
+                )
+                background = when {
+                    active && isMoon -> pillBg("#60A5FA", "#60A5FA", 16)
+                    active -> pillBg("#34D399", "#34D399", 16)
+                    isMoon -> pillBg("#0F1D33", "#2563EB", 16)
+                    else -> pillBg("#141C2E", "#26334D", 16)
+                }
+                setPadding(dp(3), dp(7), dp(3), dp(7))
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                     setMargins(dp(2), 0, dp(2), 0)
                 }
@@ -642,10 +662,10 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     selectedMode = m
                     overlayView.showBestShotCoach = false
                     overlayView.invalidate()
-                    shutterBtn.text = m.label
+                    shutterBtn.text = if (isMoon) "🌙\nLUNA" else m.label
                     updateShutterRing(isPerfect = false)
                     refreshModeRow()
-                    showBanner("${m.label}: ${m.desc}", autoHideMs = 2200L)
+                    showBanner("${m.label}: ${m.desc}", autoHideMs = 2600L)
                 }
             })
         }
