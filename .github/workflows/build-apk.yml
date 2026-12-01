@@ -1,0 +1,52 @@
+name: Compila APK & AAB Disint Camera
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout sorgenti
+        uses: actions/checkout@v4
+
+      - name: Imposta JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Imposta Gradle 8.11.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+
+      - name: Prepara keystore firma Release
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 --decode > /tmp/disint-upload-key.p12
+          fi
+
+      - name: Compila APK (Debug) e AAB firmato (Play Store)
+        env:
+          KEYSTORE_FILE: /tmp/disint-upload-key.p12
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: gradle assembleDebug bundleRelease
+
+      - name: Carica APK scaricabile
+        uses: actions/upload-artifact@v4
+        with:
+          name: DisintCamera-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Carica AAB firmato per Google Play Console
+        uses: actions/upload-artifact@v4
+        with:
+          name: DisintCamera-AAB-PlayStore
+          path: app/build/outputs/bundle/release/app-release.aab

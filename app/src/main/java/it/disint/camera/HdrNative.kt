@@ -1,0 +1,35 @@
+package it.disint.camera
+
+import android.graphics.Bitmap
+import java.nio.ByteBuffer
+
+object HdrNative {
+    init {
+        System.loadLibrary("disint_hdr")
+    }
+
+    const val MODE_MERTENS_HDR = 0
+    const val MODE_NIGHT_STACK = 1
+    const val MODE_PRO_SINGLE = 2
+
+    external fun createSession(width: Int, height: Int): Long
+    external fun addYuvFrame(
+        sessionPtr: Long,
+        yBuf: ByteBuffer,
+        uBuf: ByteBuffer,
+        vBuf: ByteBuffer,
+        yRowStride: Int,
+        uvRowStride: Int,
+        uvPixelStride: Int
+    )
+
+    external fun processToBitmap(
+        sessionPtr: Long,
+        mode: Int,
+        detailStrength: Float,
+        warmth: Float,
+        outBitmap: Bitmap
+    ): Boolean
+
+    external fun releaseSession(sessionPtr: Long)
+}

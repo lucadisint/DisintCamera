@@ -1,0 +1,677 @@
+#include <jni.h>
+#include <android/bitmap.h>
+#include <android/log.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <thread>
+#include <vector>
+
+#define TAG "DisintHDR"
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
+
+namespace {
+
+inline float clampf(float v, float lo, float hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+inline uint8_t clampU8(float v) {
+    int i = static_cast<int>(v + 0.5f);
+    return static_cast<uint8_t>(i < 0 ? 0 : (i > 255 ? 255 : i));
+}
+
+template <typename Fn>
+void parallelFor(int count, Fn fn) {
+    int nThreads = std::max(1, std::min(6, static_cast<int>(std::thread::hardware_concurrency())));
+    if (nThreads <= 1 || count < 64) {
+        fn(0, count);
+        return;
+    }
+    std::vector<std::thread> threads;
+    threads.reserve(nThreads);
+    int chunk = (count + nThreads - 1) / nThreads;
+    for (int t = 0; t < nThreads; ++t) {
+        int s = t * chunk;
+        int e = std::min(count, s + chunk);
+        if (s < e) {
+            threads.emplace_back(fn, s, e);
+        }
+    }
+    for (auto &th : threads) th.join();
+}
+
+struct Frame {
+    int w = 0;
+    int h = 0;
+    std::vector<uint8_t> rgb; // w * h * 3
+    std::vector<uint8_t> lum; // w * h (Y plane)
+};
+
+struct HdrSession {
+    int w = 0;
+    int h = 0;
+    std::vector<Frame> frames;
+};
+
+// ---------------- MTB ALIGNMENT (Greg Ward, Multi-Scale Pyramid) ----------------
+
+std::vector<uint8_t> downsampleGray2x(const std::vector<uint8_t> &src, int w, int h, int &ow, int &oh) {
+    ow = std::max(1, w / 2);
+    oh = std::max(1, h / 2);
+    std::vector<uint8_t> dst(static_cast<size_t>(ow) * oh);
+    for (int y = 0; y < oh; ++y) {
+        int sy = y * 2;
+        int sy1 = std::min(sy + 1, h - 1);
+        for (int x = 0; x < ow; ++x) {
+            int sx = x * 2;
+            int sx1 = std::min(sx + 1, w - 1);
+            int sum = src[sy * w + sx] + src[sy * w + sx1] +
+                      src[sy1 * w + sx] + src[sy1 * w + sx1];
+            dst[y * ow + x] = static_cast<uint8_t>(sum >> 2);
+        }
+    }
+    return dst;
+}
+
+uint8_t computeMedian(const std::vector<uint8_t> &gray) {
+    uint32_t hist[256] = {0};
+    for (uint8_t v : gray) hist[v]++;
+    size_t half = gray.size() / 2;
+    size_t acc = 0;
+    for (int i = 0; i < 256; ++i) {
+        acc += hist[i];
+        if (acc >= half) return static_cast<uint8_t>(i);
+    }
+    return 128;
+}
+
+void buildMtbAndMask(const std::vector<uint8_t> &gray, std::vector<uint8_t> &mtb, std::vector<uint8_t> &excl) {
+    uint8_t med = computeMedian(gray);
+    int lo = std::max(0, static_cast<int>(med) - 4);
+    int hi = std::min(255, static_cast<int>(med) + 4);
+    mtb.resize(gray.size());
+    excl.resize(gray.size());
+    for (size_t i = 0; i < gray.size(); ++i) {
+        uint8_t v = gray[i];
+        mtb[i] = (v > med) ? 1 : 0;
+        excl[i] = (v < lo || v > hi) ? 1 : 0;
+    }
+}
+
+void computeMtbShift(const std::vector<uint8_t> &refY, const std::vector<uint8_t> &tgtY,
+                     int w, int h, int &outDx, int &outDy) {
+    constexpr int LEVELS = 5;
+    std::vector<std::vector<uint8_t>> rPyr(LEVELS), tPyr(LEVELS);
+    std::vector<int> ws(LEVELS), hs(LEVELS);
+
+    rPyr[0] = refY;
+    tPyr[0] = tgtY;
+    ws[0] = w;
+    hs[0] = h;
+    for (int l = 1; l < LEVELS; ++l) {
+        rPyr[l] = downsampleGray2x(rPyr[l - 1], ws[l - 1], hs[l - 1], ws[l], hs[l]);
+        tPyr[l] = downsampleGray2x(tPyr[l - 1], ws[l - 1], hs[l - 1], ws[l], hs[l]);
+    }
+
+    int curDx = 0;
+    int curDy = 0;
+    for (int l = LEVELS - 1; l >= 0; --l) {
+        curDx *= 2;
+        curDy *= 2;
+        int lw = ws[l];
+        int lh = hs[l];
+        std::vector<uint8_t> rMtb, rExcl, tMtb, tExcl;
+        buildMtbAndMask(rPyr[l], rMtb, rExcl);
+        buildMtbAndMask(tPyr[l], tMtb, tExcl);
+
+        int bestDx = curDx;
+        int bestDy = curDy;
+        uint64_t bestErr = UINT64_MAX;
+        int step = (l == 0) ? 2 : 1; // veloce ma sub-pixel preciso
+
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                int sdx = curDx + dx;
+                int sdy = curDy + dy;
+                uint64_t err = 0;
+                uint64_t valid = 0;
+
+                int yStart = std::max(0, -sdy);
+                int yEnd = std::min(lh, lh - sdy);
+                int xStart = std::max(0, -sdx);
+                int xEnd = std::min(lw, lw - sdx);
+
+                for (int y = yStart; y < yEnd; y += step) {
+                    const uint8_t *rm = &rMtb[y * lw];
+                    const uint8_t *re = &rExcl[y * lw];
+                    const uint8_t *tm = &tMtb[(y + sdy) * lw + sdx];
+                    const uint8_t *te = &tExcl[(y + sdy) * lw + sdx];
+                    for (int x = xStart; x < xEnd; x += step) {
+                        uint8_t m = re[x] & te[x];
+                        err += (rm[x] ^ tm[x]) & m;
+                        valid += m;
+                    }
+                }
+                if (valid > 64) {
+                    uint64_t normErr = (err * 100000ULL) / valid;
+                    if (normErr < bestErr) {
+                        bestErr = normErr;
+                        bestDx = sdx;
+                        bestDy = sdy;
+                    }
+                }
+            }
+        }
+        curDx = std::max(-40, std::min(40, bestDx));
+        curDy = std::max(-40, std::min(40, bestDy));
+    }
+    outDx = curDx;
+    outDy = curDy;
+}
+
+void shiftFrameRgbInPlace(Frame &f, int dx, int dy) {
+    if (dx == 0 && dy == 0) return;
+    int w = f.w, h = f.h;
+    std::vector<uint8_t> shifted(f.rgb.size());
+    parallelFor(h, [&](int ys, int ye) {
+        for (int y = ys; y < ye; ++y) {
+            int sy = std::max(0, std::min(h - 1, y + dy));
+            uint8_t *dstRow = &shifted[static_cast<size_t>(y) * w * 3];
+            const uint8_t *srcRow = &f.rgb[static_cast<size_t>(sy) * w * 3];
+            for (int x = 0; x < w; ++x) {
+                int sx = std::max(0, std::min(w - 1, x + dx));
+                dstRow[x * 3]     = srcRow[sx * 3];
+                dstRow[x * 3 + 1] = srcRow[sx * 3 + 1];
+                dstRow[x * 3 + 2] = srcRow[sx * 3 + 2];
+            }
+        }
+    });
+    f.rgb.swap(shifted);
+}
+
+// ---------------- PYRAMID HELPERS (MERTENS EXPOSURE FUSION) ----------------
+
+struct FloatImg {
+    int w = 0;
+    int h = 0;
+    int c = 1; // 1 o 3 canali
+    std::vector<float> data;
+    FloatImg() = default;
+    FloatImg(int w_, int h_, int c_) : w(w_), h(h_), c(c_), data(static_cast<size_t>(w_) * h_ * c_, 0.0f) {}
+};
+
+FloatImg blur5x5(const FloatImg &src) {
+    int w = src.w, h = src.h, c = src.c;
+    FloatImg tmp(w, h, c);
+    FloatImg dst(w, h, c);
+    constexpr float k0 = 0.0625f, k1 = 0.25f, k2 = 0.375f;
+
+    // Horizontal pass
+    parallelFor(h, [&](int ys, int ye) {
+        for (int y = ys; y < ye; ++y) {
+            const float *sRow = &src.data[static_cast<size_t>(y) * w * c];
+            float *tRow = &tmp.data[static_cast<size_t>(y) * w * c];
+            for (int x = 0; x < w; ++x) {
+                int xm2 = std::max(0, x - 2), xm1 = std::max(0, x - 1);
+                int xp1 = std::min(w - 1, x + 1), xp2 = std::min(w - 1, x + 2);
+                for (int ch = 0; ch < c; ++ch) {
+                    tRow[x * c + ch] =
+                        sRow[xm2 * c + ch] * k0 + sRow[xm1 * c + ch] * k1 +
+                        sRow[x * c + ch]   * k2 + sRow[xp1 * c + ch] * k1 +
+                        sRow[xp2 * c + ch] * k0;
+                }
+            }
+        }
+    });
+
+    // Vertical pass
+    parallelFor(h, [&](int ys, int ye) {
+        for (int y = ys; y < ye; ++y) {
+            int ym2 = std::max(0, y - 2), ym1 = std::max(0, y - 1);
+            int yp1 = std::min(h - 1, y + 1), yp2 = std::min(h - 1, y + 2);
+            const float *r0 = &tmp.data[static_cast<size_t>(ym2) * w * c];
+            const float *r1 = &tmp.data[static_cast<size_t>(ym1) * w * c];
+            const float *r2 = &tmp.data[static_cast<size_t>(y)   * w * c];
+            const float *r3 = &tmp.data[static_cast<size_t>(yp1) * w * c];
+            const float *r4 = &tmp.data[static_cast<size_t>(yp2) * w * c];
+            float *dRow = &dst.data[static_cast<size_t>(y) * w * c];
+            int rowElems = w * c;
+            for (int i = 0; i < rowElems; ++i) {
+                dRow[i] = r0[i] * k0 + r1[i] * k1 + r2[i] * k2 + r3[i] * k1 + r4[i] * k0;
+            }
+        }
+    });
+    return dst;
+}
+
+FloatImg downsampleHalf(const FloatImg &src) {
+    FloatImg blurred = blur5x5(src);
+    int ow = std::max(1, (src.w + 1) / 2);
+    int oh = std::max(1, (src.h + 1) / 2);
+    FloatImg dst(ow, oh, src.c);
+    int c = src.c;
+    for (int y = 0; y < oh; ++y) {
+        int sy = std::min(src.h - 1, y * 2);
+        const float *sRow = &blurred.data[static_cast<size_t>(sy) * src.w * c];
+        float *dRow = &dst.data[static_cast<size_t>(y) * ow * c];
+        for (int x = 0; x < ow; ++x) {
+            int sx = std::min(src.w - 1, x * 2);
+            for (int ch = 0; ch < c; ++ch) {
+                dRow[x * c + ch] = sRow[sx * c + ch];
+            }
+        }
+    }
+    return dst;
+}
+
+FloatImg upsampleTo(const FloatImg &src, int targetW, int targetH) {
+    FloatImg dst(targetW, targetH, src.c);
+    int c = src.c;
+    float scaleX = static_cast<float>(src.w) / targetW;
+    float scaleY = static_cast<float>(src.h) / targetH;
+    parallelFor(targetH, [&](int ys, int ye) {
+        for (int y = ys; y < ye; ++y) {
+            float fy = (y + 0.5f) * scaleY - 0.5f;
+            int y0 = std::max(0, std::min(src.h - 1, static_cast<int>(std::floor(fy))));
+            int y1 = std::min(src.h - 1, y0 + 1);
+            float wy = clampf(fy - y0, 0.0f, 1.0f);
+            const float *r0 = &src.data[static_cast<size_t>(y0) * src.w * c];
+            const float *r1 = &src.data[static_cast<size_t>(y1) * src.w * c];
+            float *dRow = &dst.data[static_cast<size_t>(y) * targetW * c];
+            for (int x = 0; x < targetW; ++x) {
+                float fx = (x + 0.5f) * scaleX - 0.5f;
+                int x0 = std::max(0, std::min(src.w - 1, static_cast<int>(std::floor(fx))));
+                int x1 = std::min(src.w - 1, x0 + 1);
+                float wx = clampf(fx - x0, 0.0f, 1.0f);
+                for (int ch = 0; ch < c; ++ch) {
+                    float top = r0[x0 * c + ch] * (1.0f - wx) + r0[x1 * c + ch] * wx;
+                    float bot = r1[x0 * c + ch] * (1.0f - wx) + r1[x1 * c + ch] * wx;
+                    dRow[x * c + ch] = top * (1.0f - wy) + bot * wy;
+                }
+            }
+        }
+    });
+    return dst;
+}
+
+// ---------------- MERTENS EXPOSURE FUSION (6-LEVEL LAPLACIAN PYRAMID) ----------------
+
+FloatImg runMertensFusion(const std::vector<Frame> &frames, int w, int h) {
+    int n = static_cast<int>(frames.size());
+    constexpr int LEVELS = 6;
+    size_t nPix = static_cast<size_t>(w) * h;
+
+    // 1. Calcola pesi Mertens (Contrasto * Saturazione * Buona Esposizione)
+    std::vector<FloatImg> weights(n);
+    std::vector<float> weightSum(nPix, 0.0f);
+
+    for (int k = 0; k < n; ++k) {
+        weights[k] = FloatImg(w, h, 1);
+        const uint8_t *rgb = frames[k].rgb.data();
+        float *wOut = weights[k].data.data();
+
+        parallelFor(h, [&](int ys, int ye) {
+            constexpr float inv255 = 1.0f / 255.0f;
+            constexpr float invTwoSigma2 = 1.0f / (2.0f * 0.22f * 0.22f);
+            for (int y = ys; y < ye; ++y) {
+                int ym = std::max(0, y - 1), yp = std::min(h - 1, y + 1);
+                for (int x = 0; x < w; ++x) {
+                    int xm = std::max(0, x - 1), xp = std::min(w - 1, x + 1);
+                    size_t idx = static_cast<size_t>(y) * w + x;
+                    float r = rgb[idx * 3] * inv255;
+                    float g = rgb[idx * 3 + 1] * inv255;
+                    float b = rgb[idx * 3 + 2] * inv255;
+
+                    // Luminanza e Laplaciano rapido (Contrasto)
+                    auto lumAt = [&](int xx, int yy) -> float {
+                        size_t i3 = (static_cast<size_t>(yy) * w + xx) * 3;
+                        return (0.299f * rgb[i3] + 0.587f * rgb[i3 + 1] + 0.114f * rgb[i3 + 2]) * inv255;
+                    };
+                    float lc = lumAt(x, y);
+                    float contrast = std::fabs(
+                        4.0f * lc - lumAt(xm, y) - lumAt(xp, y) - lumAt(x, ym) - lumAt(x, yp)
+                    );
+
+                    // Saturazione (std dev R,G,B)
+                    float mean = (r + g + b) * (1.0f / 3.0f);
+                    float dr = r - mean, dg = g - mean, db = b - mean;
+                    float sat = std::sqrt((dr * dr + dg * dg + db * db) * (1.0f / 3.0f));
+
+                    // Buona esposizione centrata leggermente a 0.48 per proteggere cieli alba/tramonto
+                    float er = r - 0.48f, eg = g - 0.48f, eb = b - 0.48f;
+                    float wellExp = std::exp(-(er * er + eg * eg + eb * eb) * invTwoSigma2);
+
+                    float wVal = (contrast + 0.03f) * (sat + 0.08f) * wellExp + 1e-5f;
+                    wOut[idx] = wVal;
+                }
+            }
+        });
+        for (size_t i = 0; i < nPix; ++i) weightSum[i] += wOut[i];
+    }
+
+    // Normalizza i pesi (somma = 1 per ogni pixel)
+    for (int k = 0; k < n; ++k) {
+        float *wOut = weights[k].data.data();
+        parallelFor(h, [&](int ys, int ye) {
+            for (int y = ys; y < ye; ++y) {
+                size_t row = static_cast<size_t>(y) * w;
+                for (int x = 0; x < w; ++x) {
+                    size_t i = row + x;
+                    wOut[i] /= (weightSum[i] + 1e-7f);
+                }
+            }
+        });
+    }
+
+    // 2. Accumula Piramide Laplaciana fusa livello per livello (risparmia moltissima RAM!)
+    std::vector<FloatImg> fusedPyr(LEVELS);
+    {
+        int lw = w, lh = h;
+        for (int l = 0; l < LEVELS; ++l) {
+            fusedPyr[l] = FloatImg(lw, lh, 3);
+            lw = std::max(1, (lw + 1) / 2);
+            lh = std::max(1, (lh + 1) / 2);
+        }
+    }
+
+    for (int k = 0; k < n; ++k) {
+        FloatImg imgCur(w, h, 3);
+        const uint8_t *srcRgb = frames[k].rgb.data();
+        parallelFor(h, [&](int ys, int ye) {
+            constexpr float inv255 = 1.0f / 255.0f;
+            for (int y = ys; y < ye; ++y) {
+                size_t start = static_cast<size_t>(y) * w * 3;
+                size_t end = start + static_cast<size_t>(w) * 3;
+                for (size_t i = start; i < end; ++i) imgCur.data[i] = srcRgb[i] * inv255;
+            }
+        });
+
+        FloatImg wCur = std::move(weights[k]);
+        for (int l = 0; l < LEVELS; ++l) {
+            FloatImg lap;
+            if (l < LEVELS - 1) {
+                FloatImg imgNext = downsampleHalf(imgCur);
+                FloatImg imgUp = upsampleTo(imgNext, imgCur.w, imgCur.h);
+                lap = FloatImg(imgCur.w, imgCur.h, 3);
+                size_t len = imgCur.data.size();
+                for (size_t i = 0; i < len; ++i) lap.data[i] = imgCur.data[i] - imgUp.data[i];
+                imgCur = std::move(imgNext);
+            } else {
+                lap = std::move(imgCur);
+            }
+
+            // Accumula fusedPyr[l] += wCur * lap
+            int lw = lap.w, lh = lap.h;
+            parallelFor(lh, [&](int ys, int ye) {
+                for (int y = ys; y < ye; ++y) {
+                    size_t rowW = static_cast<size_t>(y) * lw;
+                    for (int x = 0; x < lw; ++x) {
+                        float wt = wCur.data[rowW + x];
+                        size_t i3 = (rowW + x) * 3;
+                        fusedPyr[l].data[i3]     += wt * lap.data[i3];
+                        fusedPyr[l].data[i3 + 1] += wt * lap.data[i3 + 1];
+                        fusedPyr[l].data[i3 + 2] += wt * lap.data[i3 + 2];
+                    }
+                }
+            });
+
+            if (l < LEVELS - 1) {
+                wCur = downsampleHalf(wCur);
+            }
+        }
+    }
+
+    // 3. Ricostruisci la piramide dal livello più basso al livello 0
+    FloatImg result = std::move(fusedPyr[LEVELS - 1]);
+    for (int l = LEVELS - 2; l >= 0; --l) {
+        FloatImg up = upsampleTo(result, fusedPyr[l].w, fusedPyr[l].h);
+        size_t len = fusedPyr[l].data.size();
+        for (size_t i = 0; i < len; ++i) {
+            up.data[i] += fusedPyr[l].data[i];
+        }
+        result = std::move(up);
+    }
+    return result;
+}
+
+// ---------------- NIGHT STACKING (ANTI-NOISE + ANTI-GHOSTING) ----------------
+
+FloatImg runNightStack(const std::vector<Frame> &frames, int w, int h, int refIdx) {
+    int n = static_cast<int>(frames.size());
+    FloatImg out(w, h, 3);
+    const uint8_t *refRgb = frames[refIdx].rgb.data();
+
+    parallelFor(h, [&](int ys, int ye) {
+        constexpr float inv255 = 1.0f / 255.0f;
+        constexpr float invGhostSigma2 = 1.0f / (2.0f * 0.11f * 0.11f);
+        for (int y = ys; y < ye; ++y) {
+            size_t row = static_cast<size_t>(y) * w;
+            for (int x = 0; x < w; ++x) {
+                size_t i3 = (row + x) * 3;
+                float rr = refRgb[i3] * inv255;
+                float rg = refRgb[i3 + 1] * inv255;
+                float rb = refRgb[i3 + 2] * inv255;
+
+                float sumR = rr, sumG = rg, sumB = rb, sumW = 1.0f;
+                for (int k = 0; k < n; ++k) {
+                    if (k == refIdx) continue;
+                    const uint8_t *fk = frames[k].rgb.data();
+                    float r = fk[i3] * inv255;
+                    float g = fk[i3 + 1] * inv255;
+                    float b = fk[i3 + 2] * inv255;
+                    float diff2 = (r - rr) * (r - rr) + (g - rg) * (g - rg) + (b - rb) * (b - rb);
+                    float wt = std::exp(-diff2 * invGhostSigma2);
+                    sumR += r * wt;
+                    sumG += g * wt;
+                    sumB += b * wt;
+                    sumW += wt;
+                }
+                float rF = sumR / sumW;
+                float gF = sumG / sumW;
+                float bF = sumB / sumW;
+
+                // Delicato shadow lift + highlight roll-off per luci notturne di città
+                auto nightTone = [](float v) -> float {
+                    v = clampf(v, 0.0f, 1.0f);
+                    // Solleva leggermente ombre medie senza slavarle, controlla lampioni
+                    float lifted = v + 0.08f * v * (1.0f - v) * (1.0f - v);
+                    return lifted / (1.0f + 0.04f * lifted);
+                };
+                out.data[i3]     = nightTone(rF);
+                out.data[i3 + 1] = nightTone(gF);
+                out.data[i3 + 2] = nightTone(bF);
+            }
+        }
+    });
+    return out;
+}
+
+// ---------------- FINISHING PRO: MICRO-DETTAGLIO ADATTIVO + CALORE ----------------
+
+void applyFinishingAndWriteBitmap(const FloatImg &src, float detailStrength, float warmth,
+                                  uint32_t *dstArgb, int w, int h) {
+    // Sfocatura leggera 5x5 per Unsharp Mask pulito (solo se detailStrength > 0)
+    FloatImg blurred;
+    bool doSharpen = detailStrength > 0.01f;
+    if (doSharpen) {
+        blurred = blur5x5(src);
+    }
+
+    float rGain = 1.0f + warmth * 0.07f;
+    float bGain = 1.0f - warmth * 0.07f;
+
+    parallelFor(h, [&](int ys, int ye) {
+        for (int y = ys; y < ye; ++y) {
+            size_t row = static_cast<size_t>(y) * w;
+            for (int x = 0; x < w; ++x) {
+                size_t i = row + x;
+                size_t i3 = i * 3;
+                float r = clampf(src.data[i3], 0.0f, 1.0f);
+                float g = clampf(src.data[i3 + 1], 0.0f, 1.0f);
+                float b = clampf(src.data[i3 + 2], 0.0f, 1.0f);
+
+                if (doSharpen) {
+                    float dr = r - blurred.data[i3];
+                    float dg = g - blurred.data[i3 + 1];
+                    float db = b - blurred.data[i3 + 2];
+                    // Soglia anti-rumore: evita di esaltare grana sul cielo notturno
+                    float mag = std::fabs(dr) + std::fabs(dg) + std::fabs(db);
+                    float mask = clampf((mag - 0.025f) * 14.0f, 0.0f, 1.0f);
+                    float gain = detailStrength * mask;
+                    r += dr * gain;
+                    g += dg * gain;
+                    b += db * gain;
+                }
+
+                // Calore tramonto / bilanciamento
+                r *= rGain;
+                b *= bGain;
+
+                // S-curve cinematografica delicatissima (contrasto micro-pulito senza clipping)
+                auto softContrast = [](float v) -> float {
+                    v = clampf(v, 0.0f, 1.0f);
+                    float s = v * v * (3.0f - 2.0f * v);
+                    return v * 0.86f + s * 0.14f;
+                };
+
+                uint8_t R = clampU8(softContrast(r) * 255.0f);
+                uint8_t G = clampU8(softContrast(g) * 255.0f);
+                uint8_t B = clampU8(softContrast(b) * 255.0f);
+
+                // Android Bitmap ARGB_8888 in memoria (little-endian RGBA bytes: R, G, B, A)
+                dstArgb[i] = (0xFFu << 24) | (static_cast<uint32_t>(B) << 16) |
+                             (static_cast<uint32_t>(G) << 8) | static_cast<uint32_t>(R);
+            }
+        }
+    });
+}
+
+} // namespace
+
+extern "C" {
+
+JNIEXPORT jlong JNICALL
+Java_it_disint_camera_HdrNative_createSession(JNIEnv *env, jobject thiz, jint w, jint h) {
+    (void) env;
+    (void) thiz;
+    auto *s = new HdrSession();
+    s->w = w;
+    s->h = h;
+    return reinterpret_cast<jlong>(s);
+}
+
+JNIEXPORT void JNICALL
+Java_it_disint_camera_HdrNative_addYuvFrame(
+        JNIEnv *env, jobject thiz, jlong ptr,
+        jobject yBuf, jobject uBuf, jobject vBuf,
+        jint yRowStride, jint uvRowStride, jint uvPixelStride) {
+    (void) thiz;
+    auto *s = reinterpret_cast<HdrSession *>(ptr);
+    if (!s) return;
+
+    const auto *yPtr = static_cast<const uint8_t *>(env->GetDirectBufferAddress(yBuf));
+    const auto *uPtr = static_cast<const uint8_t *>(env->GetDirectBufferAddress(uBuf));
+    const auto *vPtr = static_cast<const uint8_t *>(env->GetDirectBufferAddress(vBuf));
+    if (!yPtr || !uPtr || !vPtr) return;
+
+    int w = s->w;
+    int h = s->h;
+    Frame f;
+    f.w = w;
+    f.h = h;
+    f.rgb.resize(static_cast<size_t>(w) * h * 3);
+    f.lum.resize(static_cast<size_t>(w) * h);
+
+    parallelFor(h, [&](int ys, int ye) {
+        for (int y = ys; y < ye; ++y) {
+            const uint8_t *yRow = yPtr + y * yRowStride;
+            const uint8_t *uRow = uPtr + (y >> 1) * uvRowStride;
+            const uint8_t *vRow = vPtr + (y >> 1) * uvRowStride;
+            uint8_t *dstRgb = &f.rgb[static_cast<size_t>(y) * w * 3];
+            uint8_t *dstLum = &f.lum[static_cast<size_t>(y) * w];
+
+            for (int x = 0; x < w; ++x) {
+                uint8_t Y = yRow[x];
+                dstLum[x] = Y;
+                int uvIdx = (x >> 1) * uvPixelStride;
+                int U = static_cast<int>(uRow[uvIdx]) - 128;
+                int V = static_cast<int>(vRow[uvIdx]) - 128;
+
+                // BT.601 Full-Range (JPEG standard)
+                int r = Y + ((1436 * V) >> 10);
+                int g = Y - ((352 * U + 731 * V) >> 10);
+                int b = Y + ((1815 * U) >> 10);
+
+                dstRgb[x * 3]     = static_cast<uint8_t>(r < 0 ? 0 : (r > 255 ? 255 : r));
+                dstRgb[x * 3 + 1] = static_cast<uint8_t>(g < 0 ? 0 : (g > 255 ? 255 : g));
+                dstRgb[x * 3 + 2] = static_cast<uint8_t>(b < 0 ? 0 : (b > 255 ? 255 : b));
+            }
+        }
+    });
+
+    s->frames.push_back(std::move(f));
+    LOGI("Added YUV frame #%zu (%dx%d)", s->frames.size(), w, h);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_it_disint_camera_HdrNative_processToBitmap(
+        JNIEnv *env, jobject thiz, jlong ptr,
+        jint mode, jfloat detailStrength, jfloat warmth, jobject outBitmap) {
+    (void) thiz;
+    auto *s = reinterpret_cast<HdrSession *>(ptr);
+    if (!s || s->frames.empty()) return JNI_FALSE;
+
+    AndroidBitmapInfo info;
+    if (AndroidBitmap_getInfo(env, outBitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS) return JNI_FALSE;
+    if (static_cast<int>(info.width) != s->w || static_cast<int>(info.height) != s->h) return JNI_FALSE;
+
+    void *pixels = nullptr;
+    if (AndroidBitmap_lockPixels(env, outBitmap, &pixels) != ANDROID_BITMAP_RESULT_SUCCESS) return JNI_FALSE;
+
+    int w = s->w, h = s->h;
+    int n = static_cast<int>(s->frames.size());
+    int refIdx = n / 2;
+
+    // Allineamento MTB multi-scala di tutti i frame rispetto al frame centrale
+    if (n > 1) {
+        for (int k = 0; k < n; ++k) {
+            if (k == refIdx) continue;
+            int dx = 0, dy = 0;
+            computeMtbShift(s->frames[refIdx].lum, s->frames[k].lum, w, h, dx, dy);
+            LOGI("MTB align frame %d -> ref %d: dx=%d, dy=%d", k, refIdx, dx, dy);
+            shiftFrameRgbInPlace(s->frames[k], dx, dy);
+        }
+    }
+
+    FloatImg fused;
+    if (n == 1 || mode == 2) {
+        // PRO singolo frame pulito
+        fused = FloatImg(w, h, 3);
+        const uint8_t *src = s->frames[refIdx].rgb.data();
+        constexpr float inv255 = 1.0f / 255.0f;
+        for (size_t i = 0; i < fused.data.size(); ++i) fused.data[i] = src[i] * inv255;
+    } else if (mode == 1) {
+        // Night Stacking (anti-rumore + anti-ghosting)
+        fused = runNightStack(s->frames, w, h, refIdx);
+    } else {
+        // HDR Mertens Exposure Fusion (Piramide Laplaciana 6 livelli)
+        fused = runMertensFusion(s->frames, w, h);
+    }
+
+    applyFinishingAndWriteBitmap(fused, detailStrength, warmth, static_cast<uint32_t *>(pixels), w, h);
+    AndroidBitmap_unlockPixels(env, outBitmap);
+    return JNI_TRUE;
+}
+
+JNIEXPORT void JNICALL
+Java_it_disint_camera_HdrNative_releaseSession(JNIEnv *env, jobject thiz, jlong ptr) {
+    (void) env;
+    (void) thiz;
+    auto *s = reinterpret_cast<HdrSession *>(ptr);
+    delete s;
+}
+
+} // extern "C"
