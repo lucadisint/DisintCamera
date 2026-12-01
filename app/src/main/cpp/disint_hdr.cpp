@@ -7,6 +7,7 @@
 #include <cstring>
 #include <thread>
 #include <vector>
+#include "pro_color_grade.h"
 
 #define TAG "DisintHDR"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
@@ -839,20 +840,19 @@ FloatImg runSyntheticHdrPlus(const std::vector<Frame> &frames, int w, int h, int
     return runMertensFusion(synth, w, h, 1);
 }
 
-// ---------------- FINISHING PRO PULITO: PROFILI SCENA (TRAMONTO/MARE/MONTAGNA) + MICRO-DETTAGLIO Y ----------------
+// ---------------- FINISHING PRO: SVILUPPO FOTOGRAFICO COMPLETO (pro_color_grade.h) + MICRO-DETTAGLIO Y ----------------
 
 void applyFinishingAndWriteBitmap(const FloatImg &src, float detailStrength, int colorProfile, int iso,
                                   uint32_t *dstArgb, int w, int h) {
     float noiseGate = 0.012f + clampf((static_cast<float>(iso) - 100.0f) / 700.0f, 0.0f, 1.0f) * 0.025f;
     float isoSharpScale = 1.0f - clampf((static_cast<float>(iso) - 300.0f) / 1200.0f, 0.0f, 0.65f);
-    float profSharpBoost = (colorProfile == 4) ? 0.14f : ((colorProfile == 3) ? 0.06f : 0.0f);
+    float profSharpBoost = (colorProfile == 4) ? 0.12f : ((colorProfile == 3) ? 0.05f : 0.0f);
     float effDetail = (detailStrength + profSharpBoost) * isoSharpScale;
     bool doSharpen = effDetail > 0.02f;
 
-    FloatImg blurred;
-    if (doSharpen) {
-        blurred = blur5x5(src);
-    }
+    // Blur 5x5 + blur largo raggio per Midtone Clarity, Dehaze e Unsharp Mask pulito su Y
+    FloatImg blurred = blur5x5(src);
+    FloatImg coarse = upsampleTo(downsampleHalf(downsampleHalf(downsampleHalf(blurred))), w, h);
 
     parallelFor(h, [&](int ys, int ye) {
         for (int y = ys; y < ye; ++y) {
@@ -864,60 +864,26 @@ void applyFinishingAndWriteBitmap(const FloatImg &src, float detailStrength, int
                 float g = clampf(src.data[i3 + 1], 0.0f, 1.0f);
                 float b = clampf(src.data[i3 + 2], 0.0f, 1.0f);
 
+                float yOrig = 0.299f * r + 0.587f * g + 0.114f * b;
+                float yBlur = 0.299f * blurred.data[i3] + 0.587f * blurred.data[i3 + 1] + 0.114f * blurred.data[i3 + 2];
+                float yCoarse = 0.299f * coarse.data[i3] + 0.587f * coarse.data[i3 + 1] + 0.114f * coarse.data[i3 + 2];
+
+                // Sviluppo fotografico pro condiviso (Roll-Off, Split-Toning, CPL Mare, Dehaze Montagna, Clarity, Vibrance, Neri puliti)
+                disint_grade::applyProPhotoGrade(r, g, b, yBlur, yCoarse, colorProfile);
+
                 if (doSharpen) {
-                    float yOrig = 0.299f * r + 0.587f * g + 0.114f * b;
-                    float yBlur = 0.299f * blurred.data[i3] +
-                                  0.587f * blurred.data[i3 + 1] +
-                                  0.114f * blurred.data[i3 + 2];
                     float dy = yOrig - yBlur;
                     float mag = std::fabs(dy);
                     float mask = clampf((mag - noiseGate) * 24.0f, 0.0f, 1.0f);
                     float delta = clampf(dy * effDetail * mask, -0.14f, 0.14f);
-                    r += delta;
-                    g += delta;
-                    b += delta;
+                    r = clampf(r + delta, 0.0f, 1.0f);
+                    g = clampf(g + delta, 0.0f, 1.0f);
+                    b = clampf(b + delta, 0.0f, 1.0f);
                 }
 
-                // Profili colore fotografici: 0=Neutro, 1=Tramonto, 2=Caldo+, 3=Mare (CPL), 4=Montagna (Dehaze)
-                if (colorProfile == 1) {
-                    r *= 1.045f;
-                    b *= 0.955f;
-                } else if (colorProfile == 2) {
-                    r *= 1.085f;
-                    g *= 1.010f;
-                    b *= 0.915f;
-                } else if (colorProfile == 3) {
-                    r *= 0.970f;
-                    g *= 1.008f;
-                    b *= 1.045f;
-                    float blueDom = clampf((b - r) * 2.5f, 0.0f, 1.0f);
-                    r -= blueDom * 0.025f;
-                    g += blueDom * 0.012f;
-                    b += blueDom * 0.028f;
-                    float syM = 0.299f * r + 0.587f * g + 0.114f * b;
-                    float satBoost = 1.0f + blueDom * 0.16f;
-                    r = syM + (r - syM) * satBoost;
-                    g = syM + (g - syM) * satBoost;
-                    b = syM + (b - syM) * satBoost;
-                } else if (colorProfile == 4) {
-                    float minC = std::min(r, std::min(g, b));
-                    float haze = clampf((minC - 0.12f) * 0.16f, 0.0f, 0.055f);
-                    r = (r - haze * 0.65f) * 1.03f;
-                    g = (g - haze * 0.75f) * 1.04f;
-                    b = (b - haze * 1.05f) * 1.02f;
-                    float greenDom = clampf((g - std::max(r, b)) * 3.0f, 0.0f, 1.0f);
-                    g += greenDom * 0.025f;
-                }
-
-                auto softContrast = [](float v) -> float {
-                    v = clampf(v, 0.0f, 1.0f);
-                    float s = v * v * (3.0f - 2.0f * v);
-                    return v * 0.92f + s * 0.08f;
-                };
-
-                uint8_t R = clampU8(softContrast(r) * 255.0f);
-                uint8_t G = clampU8(softContrast(g) * 255.0f);
-                uint8_t B = clampU8(softContrast(b) * 255.0f);
+                uint8_t R = clampU8(r * 255.0f);
+                uint8_t G = clampU8(g * 255.0f);
+                uint8_t B = clampU8(b * 255.0f);
 
                 dstArgb[i] = (0xFFu << 24) | (static_cast<uint32_t>(B) << 16) |
                              (static_cast<uint32_t>(G) << 8) | static_cast<uint32_t>(R);

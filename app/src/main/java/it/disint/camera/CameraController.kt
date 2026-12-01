@@ -708,7 +708,7 @@ class CameraController(
         }
 
         onStep("Salvataggio JPG Qualità 100% in Galleria…")
-        val uri = saveBitmapJpegMaxQuality(finalBmp, mode, cityExp, cityIso)
+        val uri = saveBitmapJpegMaxQuality(finalBmp, CaptureMode.MOON, cityExp, cityIso)
         val thumb = Bitmap.createScaledBitmap(finalBmp, 160, (160f * finalBmp.height / finalBmp.width).toInt().coerceAtLeast(120), true)
         finalBmp.recycle()
 

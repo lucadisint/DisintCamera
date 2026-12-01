@@ -7,6 +7,7 @@
 #include <cstring>
 #include <thread>
 #include <vector>
+#include "pro_color_grade.h"
 
 #define RAW_TAG "DisintRawHDR"
 #define RLOGI(...) __android_log_print(ANDROID_LOG_INFO, RAW_TAG, __VA_ARGS__)
@@ -696,10 +697,9 @@ Java_it_disint_camera_RawHdrNative_processRawToBitmap(
     float baseGain = rClampf(0.55f * digitalGain + 0.45f * autoGain, 0.85f, 6.5f);
     RLOGI("RAW develop: used=%d/%d geoMean=%.4f autoGain=%.2f baseGain=%.2f", usedFrames, n, geoMean, autoGain, baseGain);
 
-    // 4. HDR+ Local Tone Mapping (curva filmica + apertura ombre locale guidata da mappa morbida, ZERO aloni!)
+    // 4. HDR+ Local Tone Mapping -> sRGB puro + Sviluppo Fotografico Pro (pro_color_grade.h)
     std::vector<float> localIllum = buildSmoothLocalIllum(linLum, w, h);
 
-    // Calcola immagine sRGB + profilo fotografico dedicato (0=Neutro, 1=Tramonto, 2=Caldo+, 3=Mare, 4=Montagna)
     std::vector<float> srgb(nPix * 3);
     std::vector<float> srgbY(nPix);
     float shadowBoostMax = 1.0f + hdrStrength * 1.45f; // fino a +1.3 EV nelle ombre pulite!
@@ -720,7 +720,7 @@ Java_it_disint_camera_RawHdrNative_processRawToBitmap(
                 float g = linRgb[i3 + 1] * localGain;
                 float b = linRgb[i3 + 2] * localGain;
 
-                // Roll-off filmico morbido delle alte luci (ACES-like shoulder)
+                // Roll-off filmico morbido lineare delle alte luci (preserva i colori del tramonto!)
                 float lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
                 if (lum > 1e-5f) {
                     float mappedLum = (lum * (1.0f + lum / 10.0f)) / (1.0f + lum * 0.85f);
@@ -734,49 +734,6 @@ Java_it_disint_camera_RawHdrNative_processRawToBitmap(
                 float sg = linearToSrgb(g);
                 float sb = linearToSrgb(b);
 
-                // Applicazione profilo fotografico dedicato
-                if (colorProfile == 1) {
-                    // Tramonto: oro/ambra delicato
-                    sr *= 1.045f;
-                    sb *= 0.955f;
-                } else if (colorProfile == 2) {
-                    // Caldo+: esalta oro e rossi di albe/tramonti drammatici
-                    sr *= 1.085f;
-                    sg *= 1.010f;
-                    sb *= 0.915f;
-                } else if (colorProfile == 3) {
-                    // Mare (effetto polarizzatore CPL): azzurri/turchesi limpidi + abbatte abbaglio sull'acqua!
-                    sr *= 0.970f;
-                    sg *= 1.008f;
-                    sb *= 1.045f;
-                    float blueDom = rClampf((sb - sr) * 2.5f, 0.0f, 1.0f);
-                    // Riduce leggermente il velo chiaro su mare/cielo e intensifica ciano/blu
-                    sr -= blueDom * 0.025f;
-                    sg += blueDom * 0.012f;
-                    sb += blueDom * 0.028f;
-                    float syM = 0.299f * sr + 0.587f * sg + 0.114f * sb;
-                    float satBoost = 1.0f + blueDom * 0.16f;
-                    sr = syM + (sr - syM) * satBoost;
-                    sg = syM + (sg - syM) * satBoost;
-                    sb = syM + (sb - syM) * satBoost;
-                } else if (colorProfile == 4) {
-                    // Montagna (Dehaze alpino): taglia la foschia azzurrina lontana + verdi bosco pieni!
-                    float minC = std::min(sr, std::min(sg, sb));
-                    float haze = rClampf((minC - 0.12f) * 0.16f, 0.0f, 0.055f);
-                    sr = (sr - haze * 0.65f) * 1.03f;
-                    sg = (sg - haze * 0.75f) * 1.04f;
-                    sb = (sb - haze * 1.05f) * 1.02f;
-                    // Esalta verdi pini/prati senza toccare la neve bianca
-                    float greenDom = rClampf((sg - std::max(sr, sb)) * 3.0f, 0.0f, 1.0f);
-                    sg += greenDom * 0.025f;
-                }
-
-                // Leggerissima vivacità cromatica naturale (+8%)
-                float sy = 0.299f * sr + 0.587f * sg + 0.114f * sb;
-                sr = sy + (sr - sy) * 1.08f;
-                sg = sy + (sg - sy) * 1.08f;
-                sb = sy + (sb - sy) * 1.08f;
-
                 srgb[i3]     = rClampf(sr, 0.0f, 1.0f);
                 srgb[i3 + 1] = rClampf(sg, 0.0f, 1.0f);
                 srgb[i3 + 2] = rClampf(sb, 0.0f, 1.0f);
@@ -785,17 +742,18 @@ Java_it_disint_camera_RawHdrNative_processRawToBitmap(
         }
     });
 
-    // Montagna e Mare beneficiano di un pizzico di micro-chiarezza extra sulle creste/onde
-    float effDetail = (colorProfile == 4) ? (detailStrength * 1.18f + 0.08f)
-                    : (colorProfile == 3) ? (detailStrength * 1.10f + 0.04f)
-                    : detailStrength;
+    // Blur 5x5 + mappa morbida largo raggio su srgbY per Midtone Clarity + micro-dettaglio Y
+    std::vector<float> blurY = blurGray5x5(srgbY, w, h);
+    std::vector<float> coarseY = buildSmoothLocalIllum(srgbY, w, h);
 
-    // 5. Micro-dettaglio pulito SOLO su luminanza Y
+    // 5. Sviluppo Fotografico Pro (Highlight roll-off, Split-Toning, Polarizzatore Mare, Dehaze Montagna,
+    //    Midtone Clarity, Vibrance selettiva, Neri puliti) + Micro-dettaglio Y anti-rumore
+    float effDetail = (colorProfile == 4) ? (detailStrength * 1.15f + 0.06f)
+                    : (colorProfile == 3) ? (detailStrength * 1.08f + 0.03f)
+                    : detailStrength;
     float noiseGate = (0.010f + rClampf((static_cast<float>(iso) - 100.0f) / 700.0f, 0.0f, 1.0f) * 0.020f) /
                       std::sqrt(static_cast<float>(std::max(1, usedFrames)));
     bool doSharp = effDetail > 0.02f;
-    std::vector<float> blurY;
-    if (doSharp) blurY = blurGray5x5(srgbY, w, h);
 
     auto *dstArgb = static_cast<uint32_t *>(pixels);
     rawParallelFor(h, [&](int ys, int ye) {
@@ -808,25 +766,21 @@ Java_it_disint_camera_RawHdrNative_processRawToBitmap(
                 float g = srgb[i3 + 1];
                 float b = srgb[i3 + 2];
 
+                // Sviluppo fotografico pro completo!
+                disint_grade::applyProPhotoGrade(r, g, b, blurY[i], coarseY[i], colorProfile);
+
                 if (doSharp) {
                     float dy = srgbY[i] - blurY[i];
                     float mask = rClampf((std::fabs(dy) - noiseGate) * 26.0f, 0.0f, 1.0f);
                     float delta = rClampf(dy * effDetail * mask, -0.14f, 0.14f);
-                    r += delta;
-                    g += delta;
-                    b += delta;
+                    r = rClampf(r + delta, 0.0f, 1.0f);
+                    g = rClampf(g + delta, 0.0f, 1.0f);
+                    b = rClampf(b + delta, 0.0f, 1.0f);
                 }
 
-                // S-curve delicata finale (10%) per profondità e contrasto
-                auto sc = [](float v) -> float {
-                    v = rClampf(v, 0.0f, 1.0f);
-                    float s2 = v * v * (3.0f - 2.0f * v);
-                    return v * 0.90f + s2 * 0.10f;
-                };
-
-                uint8_t R = rClampU8(sc(r) * 255.0f);
-                uint8_t G = rClampU8(sc(g) * 255.0f);
-                uint8_t B = rClampU8(sc(b) * 255.0f);
+                uint8_t R = rClampU8(r * 255.0f);
+                uint8_t G = rClampU8(g * 255.0f);
+                uint8_t B = rClampU8(b * 255.0f);
                 dstArgb[i] = (0xFFu << 24) | (static_cast<uint32_t>(B) << 16) |
                              (static_cast<uint32_t>(G) << 8) | static_cast<uint32_t>(R);
             }
