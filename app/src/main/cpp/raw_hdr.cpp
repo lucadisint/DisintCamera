@@ -268,9 +268,11 @@ TileShiftGrid alignRawGreenTwoStage(const RawFrame &ref, const RawFrame &tgt) {
     return grid;
 }
 
-// ---------------- FUSIONE LINEARE ROBUSTA BAYER 16-BIT (ANTI-GHOSTING + WIENER) ----------------
+// ---------------- FUSIONE LINEARE ROBUSTA BAYER 16-BIT (ANTI-GHOSTING + WIENER SENSOR_NOISE_PROFILE) ----------------
 
-std::vector<float> mergeRawBayerFrames(const std::vector<RawFrame> &frames, int refIdx, int iso, int &outUsedFrames) {
+std::vector<float> mergeRawBayerFrames(
+        const std::vector<RawFrame> &frames, int refIdx, int iso,
+        float noiseS, float noiseO, int &outUsedFrames) {
     int w = frames[refIdx].w;
     int h = frames[refIdx].h;
     int n = static_cast<int>(frames.size());
@@ -288,10 +290,11 @@ std::vector<float> mergeRawBayerFrames(const std::vector<RawFrame> &frames, int 
         return frames[refIdx].bayer;
     }
 
-    // Parametro rumore shot+read proporzionale agli ISO per peso robusto Wiener/Gaussiano
+    // FIX RAW #2: usa il VERO SENSOR_NOISE_PROFILE (varianza = S * x + O) del sensore S23 Ultra!
+    bool hasHwNoise = (noiseS > 1e-8f || noiseO > 1e-9f);
     float isoScale = std::sqrt(std::max(50.0f, static_cast<float>(iso)) / 100.0f);
-    float readNoise = 0.008f * isoScale;
-    float shotK = 0.045f * isoScale;
+    float fallbackRead = 0.008f * isoScale;
+    float fallbackShot = 0.045f * isoScale;
 
     std::vector<float> merged(static_cast<size_t>(w) * h, 0.0f);
     const float *refB = frames[refIdx].bayer.data();
@@ -303,7 +306,11 @@ std::vector<float> mergeRawBayerFrames(const std::vector<RawFrame> &frames, int 
             for (int x = 0; x < w; ++x) {
                 int gx = std::min(TileShiftGrid::GX - 1, (x * TileShiftGrid::GX) / w);
                 float rVal = refB[row + x];
-                float sigma = readNoise + shotK * std::sqrt(std::max(0.0f, rVal));
+                float rClamped = rClampf(rVal, 0.0f, 1.0f);
+                // 2.6x deviazione standard fisica del rumore: accetta rumore reale, rigetta ghosting!
+                float sigma = hasHwNoise
+                    ? (2.6f * std::sqrt(std::max(1e-7f, noiseS * rClamped + noiseO)) + 0.004f)
+                    : (fallbackRead + fallbackShot * std::sqrt(rClamped));
                 float invTwoSig2 = 1.0f / (2.0f * sigma * sigma + 1e-7f);
 
                 float sum = rVal;
@@ -550,9 +557,13 @@ Java_it_disint_camera_RawHdrNative_addRaw16Frame(
             float wyL = fyL - ly0;
 
             for (int x = 0; x < w; ++x) {
+                // FIX RAW #1: Dynamic Black Level indicizzato per quad Bayer (0:(0,0), 1:(1,0), 2:(0,1), 3:(1,1))
+                // mentre LensShadingMap è in ordine [R, Ge, Go, B] (= bayerChannel)
+                int quadIdx = ((y & 1) << 1) | (x & 1);
                 int ch = bayerChannel(cfa, x, y); // 0=R, 1=Gr, 2=Gb, 3=B
-                float denom = std::max(1.0f, wl - bl[ch]);
-                float v = (static_cast<float>(row16[x]) - bl[ch]) / denom;
+                float blVal = bl[quadIdx];
+                float denom = std::max(1.0f, wl - blVal);
+                float v = (static_cast<float>(row16[x]) - blVal) / denom;
                 if (v < 0.0f) v = 0.0f;
 
                 if (hasLsc) {
@@ -560,7 +571,6 @@ Java_it_disint_camera_RawHdrNative_addRaw16Frame(
                     int lx0 = std::min(lscCols - 1, static_cast<int>(fxL));
                     int lx1 = std::min(lscCols - 1, lx0 + 1);
                     float wxL = fxL - lx0;
-                    // LensShadingMap ordine canali Android: [R, Geven, Godd, B] -> coincide con ch 0..3!
                     float g00 = lsc[(ly0 * lscCols + lx0) * 4 + ch];
                     float g10 = lsc[(ly0 * lscCols + lx1) * 4 + ch];
                     float g01 = lsc[(ly1 * lscCols + lx0) * 4 + ch];
@@ -569,7 +579,8 @@ Java_it_disint_camera_RawHdrNative_addRaw16Frame(
                                  (g01 * (1.0f - wxL) + g11 * wxL) * wyL;
                     v *= rClampf(gain, 0.7f, 3.5f);
                 }
-                dst[x] = rClampf(v, 0.0f, 1.0f);
+                // FIX RAW #3: niente clipping prematuro a 1.0 dopo LSC (preserva headroom lineare fino a 3.5!)
+                dst[x] = rClampf(v, 0.0f, 3.5f);
             }
         }
     });
@@ -607,6 +618,8 @@ Java_it_disint_camera_RawHdrNative_processRawToBitmap(
         JNIEnv *env, jobject thiz, jlong ptr,
         jfloatArray wbGainsArr,       // [wbR, wbG, wbB]
         jfloatArray camToSrgbMatArr,  // 9 float (3x3 row-major)
+        jfloat noiseS,                // SENSOR_NOISE_PROFILE shot coeff S
+        jfloat noiseO,                // SENSOR_NOISE_PROFILE read floor O
         jfloat digitalGain,           // guadagno lineare target (es. 1.0..4.0)
         jfloat hdrStrength,           // forza apertura ombre HDR+ (0.0..1.0)
         jfloat detailStrength,
@@ -637,9 +650,9 @@ Java_it_disint_camera_RawHdrNative_processRawToBitmap(
         }
     }
 
-    // 1. Allineamento Bayer + Fusione lineare robusta a 16-bit
+    // 1. Allineamento Bayer + Fusione lineare robusta a 16-bit con SENSOR_NOISE_PROFILE reale
     int usedFrames = 1;
-    std::vector<float> mergedBayer = mergeRawBayerFrames(s->frames, refIdx, iso, usedFrames);
+    std::vector<float> mergedBayer = mergeRawBayerFrames(s->frames, refIdx, iso, noiseS, noiseO, usedFrames);
 
     // 2. Demosaicing Malvar-He-Cutler 5x5 ad alta nitidezza
     std::vector<float> linRgb = demosaicMalvar5x5(mergedBayer, w, h, s->cfa);
@@ -658,7 +671,18 @@ Java_it_disint_camera_RawHdrNative_processRawToBitmap(
         env->GetFloatArrayRegion(camToSrgbMatArr, 0, 9, ccm);
     }
 
-    // Applica WB + CCM in spazio lineare + calcola luminanza lineare per esposizione automatica HDR+
+    // FIX RAW #3: Protezione anti-magenta sulle alte luci sature!
+    // Quando un canale (di solito G) satura vicino a 1.0 nel sensore prima del WB, r*wbR supererebbe g*1.0
+    // creando sole/lampioni rosa-magenta: sfuma dolcemente i pixel saturi verso bianco neutro!
+    float minWb = std::min(wb[0], std::min(wb[1], wb[2]));
+    float maxWb = std::max(wb[0], std::max(wb[1], wb[2]));
+    float wbNormScale = 1.0f / std::max(0.1f, minWb);
+    float nWbR = wb[0] * wbNormScale;
+    float nWbG = wb[1] * wbNormScale;
+    float nWbB = wb[2] * wbNormScale;
+    (void) maxWb;
+
+    // Applica WB + anti-magenta highlight recovery + CCM in spazio lineare
     size_t nPix = static_cast<size_t>(w) * h;
     std::vector<float> linLum(nPix);
 
@@ -668,9 +692,23 @@ Java_it_disint_camera_RawHdrNative_processRawToBitmap(
             for (int x = 0; x < w; ++x) {
                 size_t i = row + x;
                 size_t i3 = i * 3;
-                float cr = linRgb[i3]     * wb[0];
-                float cg = linRgb[i3 + 1] * wb[1];
-                float cb = linRgb[i3 + 2] * wb[2];
+                float rawR = linRgb[i3];
+                float rawG = linRgb[i3 + 1];
+                float rawB = linRgb[i3 + 2];
+
+                float cr = rawR * nWbR;
+                float cg = rawG * nWbG;
+                float cb = rawB * nWbB;
+
+                // Se almeno un canale grezzo è vicino a saturazione sensore (>0.92), evita clipping magenta
+                float rawMax = std::max(rawR, std::max(rawG, rawB));
+                if (rawMax > 0.90f) {
+                    float satFrac = rClampf((rawMax - 0.90f) / 0.14f, 0.0f, 1.0f);
+                    float maxC = std::max(cr, std::max(cg, cb));
+                    cr = cr * (1.0f - satFrac) + maxC * satFrac;
+                    cg = cg * (1.0f - satFrac) + maxC * satFrac;
+                    cb = cb * (1.0f - satFrac) + maxC * satFrac;
+                }
 
                 float sr = std::max(0.0f, ccm[0] * cr + ccm[1] * cg + ccm[2] * cb);
                 float sg = std::max(0.0f, ccm[3] * cr + ccm[4] * cg + ccm[5] * cb);

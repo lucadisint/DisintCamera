@@ -29,6 +29,8 @@ object RawHdrNative {
         sessionPtr: Long,
         wbGains: FloatArray,
         camToSrgbMat: FloatArray,
+        noiseS: Float,
+        noiseO: Float,
         digitalGain: Float,
         hdrStrength: Float,
         detailStrength: Float,

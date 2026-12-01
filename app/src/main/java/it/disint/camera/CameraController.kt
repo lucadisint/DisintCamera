@@ -119,6 +119,8 @@ class CameraController(
     @Volatile private var liveBlackLevels: FloatArray = floatArrayOf(64f, 64f, 64f, 64f)
     @Volatile private var liveWhiteLevel: Float = 1023f
     @Volatile private var liveNeutralWb: FloatArray = floatArrayOf(1.8f, 1.0f, 1.6f)
+    @Volatile private var liveNoiseS: Float = 0f
+    @Volatile private var liveNoiseO: Float = 0f
     @Volatile private var liveLscMap: FloatArray? = null
     @Volatile private var liveLscCols: Int = 0
     @Volatile private var liveLscRows: Int = 0
@@ -127,15 +129,13 @@ class CameraController(
     @Volatile private var pendingJpegBytes: ByteArray? = null
     @Volatile private var jpegLatch: CountDownLatch? = null
 
-    // Ricezione sincrona RAW16 burst
-    @Volatile private var activeRawSessionPtr: Long = 0L
+    // Ricezione sincrona RAW16 burst accoppiati esattamente per SENSOR_TIMESTAMP (FIX RAW #4!)
+    private data class RawBufferedFrame(val image: Image, val gyro: Float)
+    private val pendingRawImages = mutableListOf<RawBufferedFrame>()
+    private val burstResultsByTs = HashMap<Long, TotalCaptureResult>()
+    @Volatile private var collectingRawBurst: Boolean = false
     @Volatile private var rawExpectedFrames: Int = 0
-    @Volatile private var rawReceivedFrames: Int = 0
     @Volatile private var rawBurstLatch: CountDownLatch? = null
-    @Volatile private var keepFirstRawForDng: Boolean = false
-    @Volatile private var savedDngImage: Image? = null
-    @Volatile private var savedDngResult: TotalCaptureResult? = null
-    @Volatile private var dngResultLatch: CountDownLatch? = null
 
     fun startBackground() {
         if (bgThread == null) {
@@ -274,33 +274,82 @@ class CameraController(
     }
 
     private fun handleIncomingRawImage(img: Image) {
-        var keepOpenForDng = false
-        try {
-            val ptr = activeRawSessionPtr
-            if (ptr != 0L && rawReceivedFrames < rawExpectedFrames) {
-                val plane = img.planes[0]
-                val lsc = liveLscMap
-                RawHdrNative.addRaw16Frame(
-                    ptr,
-                    plane.buffer,
-                    plane.rowStride,
-                    liveBlackLevels,
-                    liveWhiteLevel,
-                    lsc,
-                    liveLscCols,
-                    liveLscRows,
-                    currentGyroRadSec
-                )
-                if (rawReceivedFrames == 0 && keepFirstRawForDng && savedDngImage == null) {
-                    savedDngImage = img
-                    keepOpenForDng = true
-                }
-                rawReceivedFrames++
+        synchronized(pendingRawImages) {
+            if (collectingRawBurst && pendingRawImages.size < rawExpectedFrames) {
+                pendingRawImages.add(RawBufferedFrame(img, currentGyroRadSec))
                 rawBurstLatch?.countDown()
+                return
+            }
+        }
+        img.close()
+    }
+
+    /**
+     * FIX RAW #4: trasferisce tutti i frame RAW bufferizzati in C++ usando i metadati ESATTI del
+     * TotalCaptureResult del burst (accoppiato via SENSOR_TIMESTAMP, al vero ISO del burst!),
+     * salva opzionalmente il DNG sul frame 0 e chiude in sicurezza tutte le Image.
+     */
+    private fun ingestBufferedRawFrames(
+        sessionPtr: Long,
+        chars: CameraCharacteristics,
+        saveDng: Boolean,
+        mode: CaptureMode,
+        rotationDeg: Int,
+        onStep: (String) -> Unit
+    ): Pair<Int, Boolean> {
+        val framesCopy: List<RawBufferedFrame>
+        val resultsCopy: Map<Long, TotalCaptureResult>
+        synchronized(pendingRawImages) {
+            collectingRawBurst = false
+            framesCopy = pendingRawImages.toList()
+            pendingRawImages.clear()
+        }
+        synchronized(burstResultsByTs) {
+            resultsCopy = HashMap(burstResultsByTs)
+            burstResultsByTs.clear()
+        }
+
+        val fallbackRes = resultsCopy.values.firstOrNull()
+        var ingested = 0
+        var dngSaved = false
+
+        try {
+            for ((idx, rf) in framesCopy.withIndex()) {
+                val img = rf.image
+                val exactRes = resultsCopy[img.timestamp] ?: fallbackRes
+                if (exactRes != null) {
+                    updateRawMetadataFromResult(exactRes)
+                }
+                val bl = exactRes?.get(CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL)?.copyOf() ?: liveBlackLevels
+                val wl = exactRes?.get(CaptureResult.SENSOR_DYNAMIC_WHITE_LEVEL)?.takeIf { it > 100 }?.toFloat() ?: liveWhiteLevel
+                var lscArr = liveLscMap
+                var lscC = liveLscCols
+                var lscR = liveLscRows
+                exactRes?.get(CaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP)?.let { m ->
+                    if (m.columnCount > 1 && m.rowCount > 1) {
+                        val a = FloatArray(m.columnCount * m.rowCount * 4)
+                        m.copyGainFactors(a, 0)
+                        lscArr = a
+                        lscC = m.columnCount
+                        lscR = m.rowCount
+                    }
+                }
+
+                val plane = img.planes[0]
+                if (RawHdrNative.addRaw16Frame(sessionPtr, plane.buffer, plane.rowStride, bl, wl, lscArr, lscC, lscR, rf.gyro)) {
+                    ingested++
+                }
+                if (idx == 0 && saveDng && exactRes != null) {
+                    onStep("Salvataggio file DNG 12-bit originale…")
+                    dngSaved = saveDngFile(chars, exactRes, img, mode, rotationDeg)
+                }
             }
         } finally {
-            if (!keepOpenForDng) img.close()
+            for (rf in framesCopy) {
+                try { rf.image.close() } catch (_: Exception) {}
+            }
         }
+        return ingested to dngSaved
     }
 
     private fun detectSamsungExtensions(id: String) {
@@ -439,6 +488,26 @@ class CameraController(
                     1.0f,
                     (gN / bN).coerceIn(0.6f, 4.5f)
                 )
+            }
+        } ?: result.get(CaptureResult.COLOR_CORRECTION_GAINS)?.let { cg ->
+            val gAvg = ((cg.greenEven + cg.greenOdd) * 0.5f).coerceAtLeast(0.1f)
+            liveNeutralWb = floatArrayOf(
+                (cg.red / gAvg).coerceIn(0.6f, 4.5f),
+                1.0f,
+                (cg.blue / gAvg).coerceIn(0.6f, 4.5f)
+            )
+        }
+        // FIX RAW #2: legge il VERO SENSOR_NOISE_PROFILE hardware (S shot noise, O read floor)!
+        result.get(CaptureResult.SENSOR_NOISE_PROFILE)?.let { np ->
+            if (np.isNotEmpty()) {
+                var sumS = 0.0
+                var sumO = 0.0
+                for (p in np) {
+                    sumS += p.first.coerceAtLeast(0.0)
+                    sumO += p.second.coerceAtLeast(0.0)
+                }
+                liveNoiseS = (sumS / np.size).toFloat()
+                liveNoiseO = (sumO / np.size).toFloat()
             }
         }
         result.get(CaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP)?.let { map ->
@@ -813,11 +882,15 @@ class CameraController(
         val digitalGain = (sceneProduct / (chosenExpNs.toDouble() * chosenIso.toDouble()).coerceAtLeast(1.0)).toFloat().coerceIn(1.0f, 5.5f)
 
         val sessionPtr = RawHdrNative.createRawSession(rawSize.width, rawSize.height, cfaPattern)
-        activeRawSessionPtr = sessionPtr
-        rawExpectedFrames = frameCount
-        rawReceivedFrames = 0
-        keepFirstRawForDng = false
+        synchronized(pendingRawImages) {
+            pendingRawImages.forEach { try { it.image.close() } catch (_: Exception) {} }
+            pendingRawImages.clear()
+            rawExpectedFrames = frameCount
+            collectingRawBurst = true
+        }
+        synchronized(burstResultsByTs) { burstResultsByTs.clear() }
         val burstLatch = CountDownLatch(frameCount)
+        val resLatch = CountDownLatch(frameCount)
         rawBurstLatch = burstLatch
 
         try {
@@ -849,21 +922,27 @@ class CameraController(
 
             session.captureBurst(requests, object : CameraCaptureSession.CaptureCallback() {
                 override fun onCaptureCompleted(s: CameraCaptureSession, r: CaptureRequest, res: TotalCaptureResult) {
+                    val ts = res.get(CaptureResult.SENSOR_TIMESTAMP) ?: 0L
+                    synchronized(burstResultsByTs) { burstResultsByTs[ts] = res }
                     updateRawMetadataFromResult(res)
+                    resLatch.countDown()
                 }
             }, bgHandler)
             burstLatch.await(6000, TimeUnit.MILLISECONDS)
+            resLatch.await(1000, TimeUnit.MILLISECONDS)
 
-            if (rawReceivedFrames == 0) throw IllegalStateException("Nessun frame RAW città ricevuto")
+            val rotation = (sensorOrientation + deviceOrientationDeg) % 360
+            val (ingested, _) = ingestBufferedRawFrames(sessionPtr, chars, saveDng = false, mode = mode, rotationDeg = rotation, onStep = onStep)
+            if (ingested == 0) throw IllegalStateException("Nessun frame RAW città ricevuto")
+
             val wb = liveNeutralWb.copyOf()
             val ccm = computeCamToSrgbMatrix(chars, wb)
             val rawBmp = Bitmap.createBitmap(rawSize.width, rawSize.height, Bitmap.Config.ARGB_8888)
-            val used = RawHdrNative.processRawToBitmap(sessionPtr, wb, ccm, digitalGain, 0.85f, detailStrength, colorProfile, chosenIso, rawBmp)
+            val used = RawHdrNative.processRawToBitmap(sessionPtr, wb, ccm, liveNoiseS, liveNoiseO, digitalGain, 0.85f, detailStrength, colorProfile, chosenIso, rawBmp)
             if (used <= 0) {
                 rawBmp.recycle()
                 throw IllegalStateException("Errore sviluppo RAW città")
             }
-            val rotation = (sensorOrientation + deviceOrientationDeg) % 360
             val finalBmp = if (rotation != 0) {
                 val m = Matrix().apply { postRotate(rotation.toFloat()) }
                 val rot = Bitmap.createBitmap(rawBmp, 0, 0, rawBmp.width, rawBmp.height, m, true)
@@ -872,7 +951,11 @@ class CameraController(
             } else rawBmp
             return Triple(finalBmp, chosenExpNs, chosenIso)
         } finally {
-            activeRawSessionPtr = 0L
+            synchronized(pendingRawImages) {
+                collectingRawBurst = false
+                pendingRawImages.forEach { try { it.image.close() } catch (_: Exception) {} }
+                pendingRawImages.clear()
+            }
             rawBurstLatch = null
             RawHdrNative.releaseRawSession(sessionPtr)
             updatePreviewRequest()
@@ -953,16 +1036,16 @@ class CameraController(
         val digitalGain = (sceneProduct / actualProduct.coerceAtLeast(1.0)).toFloat().coerceIn(1.0f, 5.5f)
 
         val sessionPtr = RawHdrNative.createRawSession(rawSize.width, rawSize.height, cfaPattern)
-        activeRawSessionPtr = sessionPtr
-        rawExpectedFrames = frameCount
-        rawReceivedFrames = 0
-        keepFirstRawForDng = saveDng
-        savedDngImage = null
-        savedDngResult = null
+        synchronized(pendingRawImages) {
+            pendingRawImages.forEach { try { it.image.close() } catch (_: Exception) {} }
+            pendingRawImages.clear()
+            rawExpectedFrames = frameCount
+            collectingRawBurst = true
+        }
+        synchronized(burstResultsByTs) { burstResultsByTs.clear() }
         val burstLatch = CountDownLatch(frameCount)
+        val resLatch = CountDownLatch(frameCount)
         rawBurstLatch = burstLatch
-        val resLatch = CountDownLatch(1)
-        dngResultLatch = resLatch
 
         try {
             val lockedFocusDist = lastFocusDistance
@@ -1003,29 +1086,20 @@ class CameraController(
             onStep("Raffica RAW 12-bit ${frameCount}× (ISO $chosenIso · ${formatShutter(chosenExpNs)})…")
             session.captureBurst(requests, object : CameraCaptureSession.CaptureCallback() {
                 override fun onCaptureCompleted(s: CameraCaptureSession, r: CaptureRequest, res: TotalCaptureResult) {
+                    val ts = res.get(CaptureResult.SENSOR_TIMESTAMP) ?: 0L
+                    synchronized(burstResultsByTs) { burstResultsByTs[ts] = res }
                     updateRawMetadataFromResult(res)
-                    if (savedDngResult == null) {
-                        savedDngResult = res
-                        resLatch.countDown()
-                    }
+                    resLatch.countDown()
                 }
             }, bgHandler)
 
             burstLatch.await(6500, TimeUnit.MILLISECONDS)
-            resLatch.await(800, TimeUnit.MILLISECONDS)
+            resLatch.await(1200, TimeUnit.MILLISECONDS)
 
-            // Se l'utente ha attivato DNG, salva subito il DNG 12-bit originale tramite DngCreator
-            var dngSaved = false
-            val dngImg = savedDngImage
-            val dngRes = savedDngResult
-            if (saveDng && dngImg != null && dngRes != null) {
-                onStep("Salvataggio file DNG 12-bit originale…")
-                dngSaved = saveDngFile(chars, dngRes, dngImg, mode, (sensorOrientation + deviceOrientationDeg) % 360)
-            }
-            try { dngImg?.close() } catch (_: Exception) {}
-            savedDngImage = null
+            val rotation = (sensorOrientation + deviceOrientationDeg) % 360
+            val (ingestedFrames, dngSaved) = ingestBufferedRawFrames(sessionPtr, chars, saveDng, mode, rotation, onStep)
 
-            if (rawReceivedFrames == 0) {
+            if (ingestedFrames == 0) {
                 throw IllegalStateException("Nessun frame RAW ricevuto, riprova")
             }
 
@@ -1039,12 +1113,14 @@ class CameraController(
                 CaptureMode.PRO -> 0.35f
             }
 
-            onStep("Fusione RAW 16-bit lineare + Demosaic C++ ($rawReceivedFrames frame)…")
+            onStep("Fusione RAW 16-bit lineare + Demosaic C++ ($ingestedFrames frame)…")
             val rawBmp = Bitmap.createBitmap(rawSize.width, rawSize.height, Bitmap.Config.ARGB_8888)
             val usedFrames = RawHdrNative.processRawToBitmap(
                 sessionPtr,
                 wb,
                 ccm,
+                liveNoiseS,
+                liveNoiseO,
                 digitalGain,
                 hdrStrength,
                 detailStrength,
@@ -1057,7 +1133,6 @@ class CameraController(
                 throw IllegalStateException("Errore sviluppo RAW C++")
             }
 
-            val rotation = (sensorOrientation + deviceOrientationDeg) % 360
             val finalBmp = if (rotation != 0) {
                 val m = Matrix().apply { postRotate(rotation.toFloat()) }
                 val rot = Bitmap.createBitmap(rawBmp, 0, 0, rawBmp.width, rawBmp.height, m, true)
@@ -1078,35 +1153,54 @@ class CameraController(
             val summary = String.format(
                 Locale.ITALY,
                 "✓ RAW12 %s%s (%d/%d fusi · ISO %d · %s) %.1fs",
-                mode.label, dngTag, usedFrames, rawReceivedFrames, chosenIso, formatShutter(chosenExpNs), elapsed
+                mode.label, dngTag, usedFrames, ingestedFrames, chosenIso, formatShutter(chosenExpNs), elapsed
             )
             return SavedPhotoResult(uri, thumb, summary)
         } finally {
-            try { savedDngImage?.close() } catch (_: Exception) {}
-            savedDngImage = null
-            savedDngResult = null
-            activeRawSessionPtr = 0L
+            synchronized(pendingRawImages) {
+                collectingRawBurst = false
+                pendingRawImages.forEach { try { it.image.close() } catch (_: Exception) {} }
+                pendingRawImages.clear()
+            }
             rawBurstLatch = null
-            dngResultLatch = null
             RawHdrNative.releaseRawSession(sessionPtr)
         }
     }
 
     /**
-     * Calcola la matrice 3x3 esatta da Camera Linear White-Balanced -> Linear sRGB D65
-     * interpolando SENSOR_FORWARD_MATRIX1 (Tungsteno ~2850K) e SENSOR_FORWARD_MATRIX2 (Daylight D65)
-     * in base al bilanciamento bianco reale del sensore, e normalizzando le righe per bianco perfetto!
+     * FIX RAW #5: Calcola la matrice 3x3 esatta Camera WB -> Linear sRGB D65 leggendo i VERI
+     * SENSOR_REFERENCE_ILLUMINANT1/2 (senza dare per scontato l'ordine Tungsteno/Daylight!)
+     * e normalizzando le righe per bianco perfetto.
      */
     private fun computeCamToSrgbMatrix(chars: CameraCharacteristics, wb: FloatArray): FloatArray {
         val fm1 = colorTransformToFloat9(chars.get(CameraCharacteristics.SENSOR_FORWARD_MATRIX1))
         val fm2 = colorTransformToFloat9(chars.get(CameraCharacteristics.SENSOR_FORWARD_MATRIX2))
+        val ill1 = chars.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT1) ?: CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_STANDARD_A
+        val ill2 = chars.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT2)?.toInt() ?: CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_D65
 
-        // Interpola tra Tungsteno (wbB/wbR alto ~2.1) e Daylight (wbB/wbR basso ~0.85)
+        fun illuminantKelvin(ill: Int): Float = when (ill) {
+            CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_STANDARD_A,
+            CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_TUNGSTEN -> 2850f
+            CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_FLUORESCENT,
+            CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_COOL_WHITE_FLUORESCENT -> 4200f
+            CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_D50 -> 5000f
+            CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_D55,
+            CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_DAYLIGHT -> 5500f
+            CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_D65 -> 6500f
+            CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_D75,
+            CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_SHADE -> 7500f
+            else -> 5000f
+        }
+
+        // Stima temperatura colore della scena dal rapporto reale wbB/wbR
         val ratio = (wb[2] / wb[0].coerceAtLeast(0.1f)).coerceIn(0.6f, 2.6f)
-        val tDaylight = ((2.1f - ratio) / (2.1f - 0.85f)).coerceIn(0f, 1f)
+        val estKelvin = (2850f + ((2.1f - ratio) / (2.1f - 0.85f)).coerceIn(0f, 1f) * (6500f - 2850f))
+        val k1 = illuminantKelvin(ill1)
+        val k2 = illuminantKelvin(ill2)
+        val t2 = if (abs(k2 - k1) > 100f) ((estKelvin - k1) / (k2 - k1)).coerceIn(0f, 1f) else 0.5f
 
         val fm: FloatArray? = when {
-            fm1 != null && fm2 != null -> FloatArray(9) { i -> fm1[i] * (1f - tDaylight) + fm2[i] * tDaylight }
+            fm1 != null && fm2 != null -> FloatArray(9) { i -> fm1[i] * (1f - t2) + fm2[i] * t2 }
             fm2 != null -> fm2
             fm1 != null -> fm1
             else -> null
