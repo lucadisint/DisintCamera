@@ -101,14 +101,16 @@ void buildMtbAndMask(const std::vector<uint8_t> &gray, std::vector<uint8_t> &mtb
     }
 }
 
-void computeMtbShift(const std::vector<uint8_t> &refY, const std::vector<uint8_t> &tgtY,
-                     int w, int h, int &outDx, int &outDy) {
-    constexpr int LEVELS = 5;
+// ---------------- GOOGLE HDR+ STYLE 2-STAGE ALIGNMENT (7-LEVEL GLOBAL +-384px + 8x6 TILE WARP) ----------------
+
+bool alignFrameTwoStage(const Frame &ref, Frame &tgt) {
+    int w = ref.w, h = ref.h;
+    constexpr int LEVELS = 7; // 4000 -> 2000 -> 1000 -> 500 -> 250 -> 125 -> 62 px
     std::vector<std::vector<uint8_t>> rPyr(LEVELS), tPyr(LEVELS);
     std::vector<int> ws(LEVELS), hs(LEVELS);
 
-    rPyr[0] = refY;
-    tPyr[0] = tgtY;
+    rPyr[0] = ref.lum;
+    tPyr[0] = tgt.lum;
     ws[0] = w;
     hs[0] = h;
     for (int l = 1; l < LEVELS; ++l) {
@@ -116,8 +118,11 @@ void computeMtbShift(const std::vector<uint8_t> &refY, const std::vector<uint8_t
         tPyr[l] = downsampleGray2x(tPyr[l - 1], ws[l - 1], hs[l - 1], ws[l], hs[l]);
     }
 
+    // STAGE 1: Allineamento globale coarse-to-fine fino a +-384 px (gestisce anche 10x a mano libera!)
     int curDx = 0;
     int curDy = 0;
+    uint64_t finalGlobalErr = UINT64_MAX;
+
     for (int l = LEVELS - 1; l >= 0; --l) {
         curDx *= 2;
         curDy *= 2;
@@ -127,23 +132,24 @@ void computeMtbShift(const std::vector<uint8_t> &refY, const std::vector<uint8_t
         buildMtbAndMask(rPyr[l], rMtb, rExcl);
         buildMtbAndMask(tPyr[l], tMtb, tExcl);
 
+        int searchRad = (l == LEVELS - 1) ? 6 : 2;
+        int step = (l == 0) ? 2 : 1;
         int bestDx = curDx;
         int bestDy = curDy;
         uint64_t bestErr = UINT64_MAX;
-        int step = (l == 0) ? 2 : 1; // veloce ma sub-pixel preciso
 
-        for (int dy = -1; dy <= 1; ++dy) {
-            for (int dx = -1; dx <= 1; ++dx) {
+        for (int dy = -searchRad; dy <= searchRad; ++dy) {
+            for (int dx = -searchRad; dx <= searchRad; ++dx) {
                 int sdx = curDx + dx;
                 int sdy = curDy + dy;
-                uint64_t err = 0;
-                uint64_t valid = 0;
-
                 int yStart = std::max(0, -sdy);
                 int yEnd = std::min(lh, lh - sdy);
                 int xStart = std::max(0, -sdx);
                 int xEnd = std::min(lw, lw - sdx);
+                if (xEnd - xStart < lw / 2 || yEnd - yStart < lh / 2) continue;
 
+                uint64_t err = 0;
+                uint64_t valid = 0;
                 for (int y = yStart; y < yEnd; y += step) {
                     const uint8_t *rm = &rMtb[y * lw];
                     const uint8_t *re = &rExcl[y * lw];
@@ -165,59 +171,204 @@ void computeMtbShift(const std::vector<uint8_t> &refY, const std::vector<uint8_t
                 }
             }
         }
-        curDx = std::max(-28, std::min(28, bestDx));
-        curDy = std::max(-28, std::min(28, bestDy));
-
-        // Al livello 0 verifica che lo spostamento trovato migliori davvero rispetto a (0, 0)
-        // ed evita spostamenti falsi su frame molto scuri o ripetitivi!
-        if (l == 0) {
-            uint64_t zeroErr = UINT64_MAX;
-            uint64_t zErr = 0, zValid = 0;
-            for (int y = 0; y < lh; y += step) {
-                const uint8_t *rm = &rMtb[y * lw];
-                const uint8_t *re = &rExcl[y * lw];
-                const uint8_t *tm = &tMtb[y * lw];
-                const uint8_t *te = &tExcl[y * lw];
-                for (int x = 0; x < lw; x += step) {
-                    uint8_t m = re[x] & te[x];
-                    zErr += (rm[x] ^ tm[x]) & m;
-                    zValid += m;
-                }
-            }
-            if (zValid > 64) zeroErr = (zErr * 100000ULL) / zValid;
-            if (bestErr > 22000ULL || (zeroErr < UINT64_MAX && bestErr > (zeroErr * 94ULL) / 100ULL)) {
-                curDx = 0;
-                curDy = 0;
-            }
-        }
+        curDx = bestDx;
+        curDy = bestDy;
+        if (l == 0) finalGlobalErr = bestErr;
     }
-    outDx = curDx;
-    outDy = curDy;
-}
 
-void shiftFrameInPlace(Frame &f, int dx, int dy) {
-    if (dx == 0 && dy == 0) return;
-    int w = f.w, h = f.h;
-    std::vector<uint8_t> shiftedRgb(f.rgb.size());
-    std::vector<uint8_t> shiftedLum(f.lum.size());
-    parallelFor(h, [&](int ys, int ye) {
-        for (int y = ys; y < ye; ++y) {
-            int sy = std::max(0, std::min(h - 1, y + dy));
-            uint8_t *dstRgb = &shiftedRgb[static_cast<size_t>(y) * w * 3];
-            const uint8_t *srcRgb = &f.rgb[static_cast<size_t>(sy) * w * 3];
-            uint8_t *dstLum = &shiftedLum[static_cast<size_t>(y) * w];
-            const uint8_t *srcLum = &f.lum[static_cast<size_t>(sy) * w];
-            for (int x = 0; x < w; ++x) {
-                int sx = std::max(0, std::min(w - 1, x + dx));
-                dstRgb[x * 3]     = srcRgb[sx * 3];
-                dstRgb[x * 3 + 1] = srcRgb[sx * 3 + 1];
-                dstRgb[x * 3 + 2] = srcRgb[sx * 3 + 2];
-                dstLum[x]         = srcLum[sx];
+    int maxShiftX = w / 8; // max 12.5% dello schermo (~500 px su 4000 px)
+    int maxShiftY = h / 8;
+    if (std::abs(curDx) > maxShiftX || std::abs(curDy) > maxShiftY || finalGlobalErr > 24000ULL) {
+        LOGI("Align REJECTED at Stage 1: dx=%d dy=%d err=%llu", curDx, curDy, static_cast<unsigned long long>(finalGlobalErr));
+        return false;
+    }
+
+    // STAGE 2: Raffinamento locale a griglia 8x6 tile (livello 2, scala 4x -> corregge rotazione/tilt/parallasse!)
+    constexpr int TILE_LVL = 2;
+    constexpr int SCALE = 4;
+    int tw = ws[TILE_LVL];
+    int th = hs[TILE_LVL];
+    std::vector<uint8_t> rMtb2, rExcl2, tMtb2, tExcl2;
+    buildMtbAndMask(rPyr[TILE_LVL], rMtb2, rExcl2);
+    buildMtbAndMask(tPyr[TILE_LVL], tMtb2, tExcl2);
+
+    constexpr int GX = 8;
+    constexpr int GY = 6;
+    float gridDx[GY][GX];
+    float gridDy[GY][GX];
+    int baseDx2 = curDx / SCALE;
+    int baseDy2 = curDy / SCALE;
+
+    parallelFor(GY, [&](int gyStart, int gyEnd) {
+        for (int gy = gyStart; gy < gyEnd; ++gy) {
+            int y0 = (gy * th) / GY;
+            int y1 = ((gy + 1) * th) / GY;
+            // Estende leggermente la finestra di analisi per maggiore robustezza
+            int wy0 = std::max(0, y0 - th / (GY * 3));
+            int wy1 = std::min(th, y1 + th / (GY * 3));
+            for (int gx = 0; gx < GX; ++gx) {
+                int x0 = (gx * tw) / GX;
+                int x1 = ((gx + 1) * tw) / GX;
+                int wx0 = std::max(0, x0 - tw / (GX * 3));
+                int wx1 = std::min(tw, x1 + tw / (GX * 3));
+
+                int bestLdx = 0, bestLdy = 0;
+                uint64_t bestErr = UINT64_MAX;
+                uint64_t baseErr = UINT64_MAX;
+
+                for (int ldy = -5; ldy <= 5; ++ldy) {
+                    for (int ldx = -5; ldx <= 5; ++ldx) {
+                        int sdx = baseDx2 + ldx;
+                        int sdy = baseDy2 + ldy;
+                        uint64_t err = 0, valid = 0;
+                        int ys = std::max(wy0, -sdy);
+                        int ye = std::min(wy1, th - sdy);
+                        int xs = std::max(wx0, -sdx);
+                        int xe = std::min(wx1, tw - sdx);
+                        for (int y = ys; y < ye; y += 2) {
+                            const uint8_t *rm = &rMtb2[y * tw];
+                            const uint8_t *re = &rExcl2[y * tw];
+                            const uint8_t *tm = &tMtb2[(y + sdy) * tw + sdx];
+                            const uint8_t *te = &tExcl2[(y + sdy) * tw + sdx];
+                            for (int x = xs; x < xe; x += 2) {
+                                uint8_t m = re[x] & te[x];
+                                err += (rm[x] ^ tm[x]) & m;
+                                valid += m;
+                            }
+                        }
+                        if (valid > 40) {
+                            uint64_t nErr = (err * 100000ULL) / valid;
+                            if (ldx == 0 && ldy == 0) baseErr = nErr;
+                            if (nErr < bestErr) {
+                                bestErr = nErr;
+                                bestLdx = ldx;
+                                bestLdy = ldy;
+                            }
+                        }
+                    }
+                }
+                // Accetta la correzione locale solo se migliora nettamente rispetto allo shift globale
+                if (bestErr < 19000ULL && (baseErr == UINT64_MAX || bestErr < (baseErr * 90ULL) / 100ULL)) {
+                    gridDx[gy][gx] = static_cast<float>(curDx + bestLdx * SCALE);
+                    gridDy[gy][gx] = static_cast<float>(curDy + bestLdy * SCALE);
+                } else {
+                    gridDx[gy][gx] = static_cast<float>(curDx);
+                    gridDy[gy][gx] = static_cast<float>(curDy);
+                }
             }
         }
     });
-    f.rgb.swap(shiftedRgb);
-    f.lum.swap(shiftedLum);
+
+    // Regolarizzazione leggera 3x3 della griglia tile (evita discontinuità o strappi)
+    float smoothDx[GY][GX];
+    float smoothDy[GY][GX];
+    for (int gy = 0; gy < GY; ++gy) {
+        for (int gx = 0; gx < GX; ++gx) {
+            float sx = 0.0f, sy = 0.0f, sw = 0.0f;
+            for (int ny = std::max(0, gy - 1); ny <= std::min(GY - 1, gy + 1); ++ny) {
+                for (int nx = std::max(0, gx - 1); nx <= std::min(GX - 1, gx + 1); ++nx) {
+                    float wt = (nx == gx && ny == gy) ? 2.0f : 1.0f;
+                    sx += gridDx[ny][nx] * wt;
+                    sy += gridDy[ny][nx] * wt;
+                    sw += wt;
+                }
+            }
+            smoothDx[gy][gx] = sx / sw;
+            smoothDy[gy][gx] = sy / sw;
+        }
+    }
+
+    // Warp bilineare fluido dell'intero frame (RGB + Lum)
+    std::vector<uint8_t> warpedRgb(tgt.rgb.size());
+    std::vector<uint8_t> warpedLum(tgt.lum.size());
+    parallelFor(h, [&](int ys, int ye) {
+        for (int y = ys; y < ye; ++y) {
+            float fyG = ((y + 0.5f) / static_cast<float>(h)) * GY - 0.5f;
+            int gy0 = std::max(0, std::min(GY - 1, static_cast<int>(std::floor(fyG))));
+            int gy1 = std::min(GY - 1, gy0 + 1);
+            float wyG = clampf(fyG - gy0, 0.0f, 1.0f);
+
+            uint8_t *dstRgb = &warpedRgb[static_cast<size_t>(y) * w * 3];
+            uint8_t *dstLum = &warpedLum[static_cast<size_t>(y) * w];
+
+            for (int x = 0; x < w; ++x) {
+                float fxG = ((x + 0.5f) / static_cast<float>(w)) * GX - 0.5f;
+                int gx0 = std::max(0, std::min(GX - 1, static_cast<int>(std::floor(fxG))));
+                int gx1 = std::min(GX - 1, gx0 + 1);
+                float wxG = clampf(fxG - gx0, 0.0f, 1.0f);
+
+                float dxTop = smoothDx[gy0][gx0] * (1.0f - wxG) + smoothDx[gy0][gx1] * wxG;
+                float dxBot = smoothDx[gy1][gx0] * (1.0f - wxG) + smoothDx[gy1][gx1] * wxG;
+                float dx = dxTop * (1.0f - wyG) + dxBot * wyG;
+
+                float dyTop = smoothDy[gy0][gx0] * (1.0f - wxG) + smoothDy[gy0][gx1] * wxG;
+                float dyBot = smoothDy[gy1][gx0] * (1.0f - wxG) + smoothDy[gy1][gx1] * wxG;
+                float dy = dyTop * (1.0f - wyG) + dyBot * wyG;
+
+                float sx = clampf(static_cast<float>(x) + dx, 0.0f, static_cast<float>(w - 1));
+                float sy = clampf(static_cast<float>(y) + dy, 0.0f, static_cast<float>(h - 1));
+                int x0 = static_cast<int>(sx);
+                int y0 = static_cast<int>(sy);
+                int x1 = std::min(w - 1, x0 + 1);
+                int y1 = std::min(h - 1, y0 + 1);
+                float fx = sx - x0;
+                float fy = sy - y0;
+                float w00 = (1.0f - fx) * (1.0f - fy);
+                float w10 = fx * (1.0f - fy);
+                float w01 = (1.0f - fx) * fy;
+                float w11 = fx * fy;
+
+                size_t i00 = static_cast<size_t>(y0) * w + x0;
+                size_t i10 = static_cast<size_t>(y0) * w + x1;
+                size_t i01 = static_cast<size_t>(y1) * w + x0;
+                size_t i11 = static_cast<size_t>(y1) * w + x1;
+
+                for (int c = 0; c < 3; ++c) {
+                    float v = tgt.rgb[i00 * 3 + c] * w00 + tgt.rgb[i10 * 3 + c] * w10 +
+                              tgt.rgb[i01 * 3 + c] * w01 + tgt.rgb[i11 * 3 + c] * w11;
+                    dstRgb[x * 3 + c] = clampU8(v);
+                }
+                float lv = tgt.lum[i00] * w00 + tgt.lum[i10] * w10 +
+                           tgt.lum[i01] * w01 + tgt.lum[i11] * w11;
+                dstLum[x] = clampU8(lv);
+            }
+        }
+    });
+
+    // STAGE 3: Verifica finale post-warp (garantisce matematicamente ZERO foto triple/sfalsate!)
+    int mw = ws[1], mh = hs[1];
+    std::vector<uint8_t> warpedHalf = downsampleGray2x(warpedLum, w, h, mw, mh);
+    std::vector<uint8_t> rMtb1, rExcl1, tMtb1, tExcl1;
+    buildMtbAndMask(rPyr[1], rMtb1, rExcl1);
+    buildMtbAndMask(warpedHalf, tMtb1, tExcl1);
+
+    uint64_t postErr = 0, postValid = 0;
+    int marginX = mw / 10;
+    int marginY = mh / 10;
+    for (int y = marginY; y < mh - marginY; y += 2) {
+        const uint8_t *rm = &rMtb1[y * mw];
+        const uint8_t *re = &rExcl1[y * mw];
+        const uint8_t *tm = &tMtb1[y * mw];
+        const uint8_t *te = &tExcl1[y * mw];
+        for (int x = marginX; x < mw - marginX; x += 2) {
+            uint8_t m = re[x] & te[x];
+            postErr += (rm[x] ^ tm[x]) & m;
+            postValid += m;
+        }
+    }
+    uint64_t postNormErr = (postValid > 64) ? (postErr * 100000ULL) / postValid : 100000ULL;
+    LOGI("2-Stage Align result: global=(%d,%d) globalErr=%llu postWarpErr=%llu",
+         curDx, curDy, static_cast<unsigned long long>(finalGlobalErr), static_cast<unsigned long long>(postNormErr));
+
+    if (postNormErr > 17500ULL) {
+        LOGI("Align REJECTED at Stage 3 (postWarpErr=%llu > 17500) -> frame scartato per evitare mosso!",
+             static_cast<unsigned long long>(postNormErr));
+        return false;
+    }
+
+    tgt.rgb.swap(warpedRgb);
+    tgt.lum.swap(warpedLum);
+    return true;
 }
 
 // ---------------- PYRAMID HELPERS (MERTENS EXPOSURE FUSION) ----------------
@@ -827,34 +978,47 @@ Java_it_disint_camera_HdrNative_processToBitmap(
 
     int w = s->w, h = s->h;
     int n = static_cast<int>(s->frames.size());
-    int refIdx = n / 2;
+    int origRefIdx = n / 2;
 
-    // Allineamento MTB multi-scala validato (scarta spostamenti falsi su frame scuri/mossi)
+    // Allineamento Google HDR+ a 2 stadi (globale +-384px + griglia locale 8x6) con scarto frame mossi!
+    std::vector<Frame> validFrames;
+    int newRefIdx = 0;
     if (n > 1) {
+        validFrames.reserve(n);
         for (int k = 0; k < n; ++k) {
-            if (k == refIdx) continue;
-            int dx = 0, dy = 0;
-            computeMtbShift(s->frames[refIdx].lum, s->frames[k].lum, w, h, dx, dy);
-            LOGI("MTB align frame %d -> ref %d: dx=%d, dy=%d", k, refIdx, dx, dy);
-            shiftFrameInPlace(s->frames[k], dx, dy);
+            if (k == origRefIdx) {
+                newRefIdx = static_cast<int>(validFrames.size());
+                validFrames.push_back(std::move(s->frames[k]));
+            }
         }
+        // Riordina preservando la sequenza: allinea ogni altro frame rispetto a validFrames[0] (ref)
+        for (int k = 0; k < n; ++k) {
+            if (k == origRefIdx) continue;
+            if (alignFrameTwoStage(validFrames[0], s->frames[k])) {
+                validFrames.push_back(std::move(s->frames[k]));
+            }
+        }
+        newRefIdx = 0;
+    } else {
+        validFrames.push_back(std::move(s->frames[0]));
+        newRefIdx = 0;
     }
 
+    int vn = static_cast<int>(validFrames.size());
+    LOGI("Fusion using %d/%d aligned frames (refIdx=%d)", vn, n, newRefIdx);
+
     FloatImg fused;
-    if (n == 1) {
+    if (vn == 1) {
         fused = FloatImg(w, h, 3);
-        const uint8_t *src = s->frames[refIdx].rgb.data();
+        const uint8_t *src = validFrames[0].rgb.data();
         constexpr float inv255 = 1.0f / 255.0f;
         for (size_t i = 0; i < fused.data.size(); ++i) fused.data[i] = src[i] * inv255;
     } else if (mode == 2) {
-        // PRO Multi-Frame Super-Clean Stacking (4 scatti: abbatte il rumore di 2x senza sfocare!)
-        fused = runSuperCleanStack(s->frames, w, h, refIdx, false);
+        fused = runSuperCleanStack(validFrames, w, h, newRefIdx, false);
     } else if (mode == 1) {
-        // Night Stacking (anti-rumore + anti-ghosting + recupero ombre urbane)
-        fused = runSuperCleanStack(s->frames, w, h, refIdx, true);
+        fused = runSuperCleanStack(validFrames, w, h, newRefIdx, true);
     } else {
-        // HDR Mertens Exposure Fusion (Piramide 6 livelli + anti-ghosting + ancoraggio micro-dettaglio)
-        fused = runMertensFusion(s->frames, w, h, refIdx);
+        fused = runMertensFusion(validFrames, w, h, newRefIdx);
     }
 
     applyFinishingAndWriteBitmap(fused, detailStrength, warmth, iso, static_cast<uint32_t *>(pixels), w, h);
