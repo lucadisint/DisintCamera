@@ -100,10 +100,22 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         warmthBtn = makeTopChip("☀ Tramonto") {
             warmthLevel = (warmthLevel + 1) % 3
             refreshTopChips()
+            val msg = when (warmthLevel) {
+                0 -> "Colore Neutro: toni fedeli senza tinta calda"
+                1 -> "Colore Tramonto: toni leggermente caldi (anteprima + foto)"
+                else -> "Colore Caldo+: esalta oro e rossi di albe/tramonti"
+            }
+            showBanner(msg, autoHideMs = 2200L)
         }
         detailBtn = makeTopChip("✦ Nitido") {
             detailLevel = (detailLevel + 1) % 3
             refreshTopChips()
+            val msg = when (detailLevel) {
+                0 -> "Dettaglio Morbido: naturale, ideale di notte ad alti ISO"
+                1 -> "Dettaglio Nitido: equilibrio ideale per tramonti e città"
+                else -> "Dettaglio Ultra: massima incisione micro-dettagli"
+            }
+            showBanner(msg, autoHideMs = 2200L)
         }
         listOf(timerBtn, gridBtn, warmthBtn, detailBtn).forEach { topBar.addView(it) }
         root.addView(topBar)
@@ -442,6 +454,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
         warmthBtn.text = when (warmthLevel) { 0 -> "☀ Neutro"; 2 -> "☀ Caldo+"; else -> "☀ Tramonto" }
         styleTopChip(warmthBtn, warmthLevel > 0)
+        overlayView.warmthPreviewAlpha = when (warmthLevel) { 0 -> 0; 2 -> 28; else -> 14 }
+        overlayView.invalidate()
 
         detailBtn.text = when (detailLevel) { 0 -> "✦ Morbido"; 2 -> "✦ Ultra"; else -> "✦ Nitido" }
         styleTopChip(detailBtn, detailLevel >= 1)
@@ -508,6 +522,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     selectedMode = m
                     shutterBtn.text = m.label
                     refreshModeRow()
+                    showBanner("${m.label}: ${m.desc}", autoHideMs = 2200L)
                 }
             })
         }

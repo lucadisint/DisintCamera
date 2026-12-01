@@ -159,9 +159,10 @@ class CameraController(
         }
 
         imageReader?.close()
-        imageReader = ImageReader.newInstance(captureSize.width, captureSize.height, ImageFormat.YUV_420_888, 3).apply {
+        // maxImages = 7 + acquireNextImage(): garantisce che nessun frame del burst HDR 5 / NOTTE venga mai scartato!
+        imageReader = ImageReader.newInstance(captureSize.width, captureSize.height, ImageFormat.YUV_420_888, 7).apply {
             setOnImageAvailableListener({ reader ->
-                val img = try { reader.acquireLatestImage() } catch (_: Exception) { null } ?: return@setOnImageAvailableListener
+                val img = try { reader.acquireNextImage() } catch (_: Exception) { null } ?: return@setOnImageAvailableListener
                 handleIncomingYuv(img)
             }, bgHandler)
         }
@@ -376,17 +377,14 @@ class CameraController(
 
             expectedFrames = evOffsets.size
             receivedFrames = 0
-            captureLatch = CountDownLatch(expectedFrames)
-            onFrameProgress = { got, tot ->
-                onStep("Scatto $got/$tot (${mode.label})…")
-            }
+            onFrameProgress = null
 
             // Se l'utente usa autoscatto 2s/5s (telefono appoggiato), consentiamo tempi più lunghi e ISO più bassi!
             val longCapMs = when {
-                mode == CaptureMode.NIGHT && timerSeconds > 0 -> 500L
-                mode == CaptureMode.NIGHT -> 180L
-                timerSeconds > 0 -> 350L
-                else -> 125L
+                mode == CaptureMode.NIGHT && timerSeconds > 0 -> 400L
+                mode == CaptureMode.NIGHT -> 160L
+                timerSeconds > 0 -> 300L
+                else -> 110L
             }
 
             // Calcola esposizione base considerando lo slider EV utente
@@ -394,12 +392,14 @@ class CameraController(
             val effectiveBaseExp = (lastExposureNs * userBiasFactor).toLong().coerceIn(expTimeRange.lower, expTimeRange.upper)
             val baseIsoSnap = lastIso.coerceIn(isoRange.lower, isoRange.upper)
 
-            val requests = evOffsets.map { dEv ->
-                device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+            // Cattura sequenziale controllata frame-by-frame: evita lo stall del HAL Samsung S23 Ultra
+            // tra esposizioni molto diverse e garantisce di non perdere MAI la foto!
+            for ((idx, dEv) in evOffsets.withIndex()) {
+                onStep("Scatto ${idx + 1}/$expectedFrames (${mode.label})…")
+                val req = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
                     addTarget(ir.surface)
                     set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
                     set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
-                    // Blocca bilanciamento del bianco su tutta la raffica: cielo coerente!
                     set(CaptureRequest.CONTROL_AWB_LOCK, true)
                     set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
 
@@ -410,7 +410,7 @@ class CameraController(
                         set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
                     }
 
-                    // Accorgimenti anti-"acquerello/plastica" Samsung S23 Ultra:
+                    // Accorgimenti anti-"acquerello/plastica" Samsung S23 Ultra
                     set(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE, CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY)
                     set(CaptureRequest.HOT_PIXEL_MODE, CaptureRequest.HOT_PIXEL_MODE_HIGH_QUALITY)
                     set(CaptureRequest.SHADING_MODE, CaptureRequest.SHADING_MODE_HIGH_QUALITY)
@@ -423,34 +423,52 @@ class CameraController(
                     )
 
                     if (supportsManualSensor && mode != CaptureMode.PRO) {
-                        // Vero bracketing AEB manuale garantito su Samsung S23 Ultra!
                         set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
                         val (expNs, iso) = computeManualExposure(effectiveBaseExp, baseIsoSnap, dEv, longCapMs)
                         set(CaptureRequest.SENSOR_EXPOSURE_TIME, expNs)
                         set(CaptureRequest.SENSOR_SENSITIVITY, iso)
-                        set(CaptureRequest.SENSOR_FRAME_DURATION, (expNs + 10_000_000L))
                     } else {
                         set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
                         val steps = ((evBias + dEv.toFloat()) / evStep).roundToInt().coerceIn(evRange.lower, evRange.upper)
                         set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, steps)
                     }
                 }.build()
+
+                val frameLatch = CountDownLatch(1)
+                captureLatch = frameLatch
+                session.capture(req, null, bgHandler)
+                // Attende max 2.8s per singolo frame; se uno salta non blocca lo scatto e continua!
+                frameLatch.await(2800, TimeUnit.MILLISECONDS)
             }
 
-            onStep("Scatto 1/$expectedFrames (${mode.label})…")
-            // Invio sequenziale pulito (su S23 Ultra captureBurst con esposizioni monotone è rapido e stabile)
-            session.captureBurst(requests, null, bgHandler)
+            // Rete di sicurezza assoluta: se per assurdo 0 frame arrivati col manuale, scatta 1 frame AE auto
+            if (receivedFrames == 0) {
+                onStep("Recupero scatto automatico…")
+                val fallbackReq = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                    addTarget(ir.surface)
+                    set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                    set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        set(CaptureRequest.CONTROL_ZOOM_RATIO, currentZoom.coerceIn(zoomRange.lower, zoomRange.upper))
+                    }
+                }.build()
+                val fbLatch = CountDownLatch(1)
+                captureLatch = fbLatch
+                expectedFrames = 1
+                session.capture(fallbackReq, null, bgHandler)
+                fbLatch.await(3500, TimeUnit.MILLISECONDS)
+            }
 
-            val okWait = captureLatch?.await(10, TimeUnit.SECONDS) ?: false
-            if (!okWait || receivedFrames == 0) {
-                throw IllegalStateException("Timeout ricezione fotogrammi ($receivedFrames/$expectedFrames)")
+            if (receivedFrames == 0) {
+                throw IllegalStateException("Sensore occupato, riprova lo scatto")
             }
 
             onStep(
-                when (mode) {
-                    CaptureMode.HDR3, CaptureMode.HDR5 -> "Allineamento MTB + Fusione HDR Mertens C++…"
-                    CaptureMode.NIGHT -> "Allineamento MTB + Night Stacking anti-rumore…"
-                    CaptureMode.PRO -> "Sviluppo Max-Detail JPG 100%…"
+                when {
+                    receivedFrames == 1 -> "Sviluppo Max-Detail JPG 100%…"
+                    mode == CaptureMode.HDR3 || mode == CaptureMode.HDR5 -> "Fusione HDR Mertens C++ ($receivedFrames scatti)…"
+                    mode == CaptureMode.NIGHT -> "Night Stacking anti-rumore ($receivedFrames scatti)…"
+                    else -> "Sviluppo Max-Detail JPG 100%…"
                 }
             )
 

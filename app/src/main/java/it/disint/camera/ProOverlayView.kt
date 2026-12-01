@@ -9,6 +9,9 @@ class ProOverlayView(context: Context) : View(context) {
     var showGrid: Boolean = true
     var showLevel: Boolean = true
     var showHistogram: Boolean = true
+    var warmthPreviewAlpha: Int = 0 // 0 = Neutro, 18 = Tramonto, 34 = Caldo+
+
+    private val warmthOverlayPaint = Paint()
 
     private var rollDeg: Float = 0f
     private var histBins: FloatArray = FloatArray(64)
@@ -67,6 +70,12 @@ class ProOverlayView(context: Context) : View(context) {
         val w = width.toFloat()
         val h = height.toFloat()
         if (w <= 0f || h <= 0f) return
+
+        // 0. Anteprima live del calore (Tramonto / Caldo+) direttamente sul mirino
+        if (warmthPreviewAlpha > 0) {
+            warmthOverlayPaint.color = Color.argb(warmthPreviewAlpha, 255, 145, 50)
+            canvas.drawRect(0f, 0f, w, h, warmthOverlayPaint)
+        }
 
         // 1. Griglia dei terzi
         if (showGrid) {
