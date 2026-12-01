@@ -628,23 +628,23 @@ FloatImg runSuperCleanStack(const std::vector<Frame> &frames, int w, int h, int 
     return out;
 }
 
-// ---------------- FINISHING PRO: CHROMA DENOISE ADATTIVO ISO + MICRO-DETTAGLIO ----------------
+// ---------------- FINISHING PRO PULITO: ZERO ARTEFATTI CROMATICI + MICRO-DETTAGLIO Y ----------------
 
 void applyFinishingAndWriteBitmap(const FloatImg &src, float detailStrength, float warmth, int iso,
                                   uint32_t *dstArgb, int w, int h) {
-    // Blur 5x5 usato sia per Chroma-Only Denoise (senza toccare la nitidezza Y!) sia per Unsharp Mask
-    FloatImg blurred = blur5x5(src);
-
-    // Forza denoise cromatico automatica in base agli ISO (0% a ISO<=120, 65% a ISO 350, 95% a ISO>=700)
-    float chromaDenoise = clampf((static_cast<float>(iso) - 110.0f) / 480.0f, 0.0f, 0.92f);
-    // Soglia anti-rumore dinamica per Unsharp Mask: ad alti ISO non amplifica MAI la grana!
-    float noiseGate = 0.009f + clampf((static_cast<float>(iso) - 100.0f) / 700.0f, 0.0f, 1.0f) * 0.025f;
-    float isoSharpScale = 1.0f - clampf((static_cast<float>(iso) - 350.0f) / 1400.0f, 0.0f, 0.55f);
+    // Soglia anti-rumore dinamica sull'Unsharp Mask: ZERO sbavature colore (niente blur Cb/Cr!)
+    float noiseGate = 0.012f + clampf((static_cast<float>(iso) - 100.0f) / 700.0f, 0.0f, 1.0f) * 0.025f;
+    float isoSharpScale = 1.0f - clampf((static_cast<float>(iso) - 300.0f) / 1200.0f, 0.0f, 0.65f);
     float effDetail = detailStrength * isoSharpScale;
     bool doSharpen = effDetail > 0.02f;
 
-    float rGain = 1.0f + warmth * 0.07f;
-    float bGain = 1.0f - warmth * 0.07f;
+    FloatImg blurred;
+    if (doSharpen) {
+        blurred = blur5x5(src);
+    }
+
+    float rGain = 1.0f + warmth * 0.065f;
+    float bGain = 1.0f - warmth * 0.065f;
 
     parallelFor(h, [&](int ys, int ye) {
         for (int y = ys; y < ye; ++y) {
@@ -656,46 +656,30 @@ void applyFinishingAndWriteBitmap(const FloatImg &src, float detailStrength, flo
                 float g = clampf(src.data[i3 + 1], 0.0f, 1.0f);
                 float b = clampf(src.data[i3 + 2], 0.0f, 1.0f);
 
-                float br = clampf(blurred.data[i3], 0.0f, 1.0f);
-                float bg = clampf(blurred.data[i3 + 1], 0.0f, 1.0f);
-                float bb = clampf(blurred.data[i3 + 2], 0.0f, 1.0f);
-
-                float yOrig = 0.299f * r + 0.587f * g + 0.114f * b;
-                float yBlur = 0.299f * br + 0.587f * bg + 0.114f * bb;
-
-                // 1. Chroma-Only Denoise: pulisce le macchioline colore (R/B) mantenendo Y al 100% nitida!
-                if (chromaDenoise > 0.02f) {
-                    float cbOrig = b - yOrig;
-                    float crOrig = r - yOrig;
-                    float cbBlur = bb - yBlur;
-                    float crBlur = br - yBlur;
-                    float cb = cbOrig * (1.0f - chromaDenoise) + cbBlur * chromaDenoise;
-                    float cr = crOrig * (1.0f - chromaDenoise) + crBlur * chromaDenoise;
-                    r = yOrig + cr;
-                    b = yOrig + cb;
-                    g = yOrig - (0.299f / 0.587f) * cr - (0.114f / 0.587f) * cb;
-                }
-
-                // 2. Unsharp Mask SOLO sulla luminanza Y con soglia anti-rumore adattiva agli ISO
+                // Unsharp Mask SOLO sulla luminanza Y: preserva il 100% della fedeltà cromatica!
                 if (doSharpen) {
+                    float yOrig = 0.299f * r + 0.587f * g + 0.114f * b;
+                    float yBlur = 0.299f * blurred.data[i3] +
+                                  0.587f * blurred.data[i3 + 1] +
+                                  0.114f * blurred.data[i3 + 2];
                     float dy = yOrig - yBlur;
                     float mag = std::fabs(dy);
-                    float mask = clampf((mag - noiseGate) * 26.0f, 0.0f, 1.0f);
-                    float delta = dy * effDetail * mask;
+                    float mask = clampf((mag - noiseGate) * 24.0f, 0.0f, 1.0f);
+                    float delta = clampf(dy * effDetail * mask, -0.14f, 0.14f);
                     r += delta;
                     g += delta;
                     b += delta;
                 }
 
-                // 3. Calore tramonto / bilanciamento
+                // Calore tramonto delicato e naturale
                 r *= rGain;
                 b *= bGain;
 
-                // 4. S-curve cinematografica delicatissima
+                // Contrasto micro-pulito leggerissimo (8%) senza alterare i colori
                 auto softContrast = [](float v) -> float {
                     v = clampf(v, 0.0f, 1.0f);
                     float s = v * v * (3.0f - 2.0f * v);
-                    return v * 0.87f + s * 0.13f;
+                    return v * 0.92f + s * 0.08f;
                 };
 
                 uint8_t R = clampU8(softContrast(r) * 255.0f);
@@ -774,6 +758,56 @@ Java_it_disint_camera_HdrNative_addYuvFrame(
 
     s->frames.push_back(std::move(f));
     LOGI("Added YUV frame #%zu (%dx%d)", s->frames.size(), w, h);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_it_disint_camera_HdrNative_addBitmapFrame(JNIEnv *env, jobject thiz, jlong ptr, jobject inBitmap) {
+    (void) thiz;
+    auto *s = reinterpret_cast<HdrSession *>(ptr);
+    if (!s) return JNI_FALSE;
+
+    AndroidBitmapInfo info;
+    if (AndroidBitmap_getInfo(env, inBitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS) return JNI_FALSE;
+    int bw = static_cast<int>(info.width);
+    int bh = static_cast<int>(info.height);
+    if (s->w <= 0 || s->h <= 0) {
+        s->w = bw;
+        s->h = bh;
+    }
+    if (bw != s->w || bh != s->h) return JNI_FALSE;
+
+    void *pixels = nullptr;
+    if (AndroidBitmap_lockPixels(env, inBitmap, &pixels) != ANDROID_BITMAP_RESULT_SUCCESS) return JNI_FALSE;
+
+    Frame f;
+    f.w = bw;
+    f.h = bh;
+    f.rgb.resize(static_cast<size_t>(bw) * bh * 3);
+    f.lum.resize(static_cast<size_t>(bw) * bh);
+
+    const auto *src = static_cast<const uint32_t *>(pixels);
+    parallelFor(bh, [&](int ys, int ye) {
+        for (int y = ys; y < ye; ++y) {
+            size_t row = static_cast<size_t>(y) * bw;
+            uint8_t *dstRgb = &f.rgb[row * 3];
+            uint8_t *dstLum = &f.lum[row];
+            for (int x = 0; x < bw; ++x) {
+                uint32_t p = src[row + x];
+                uint8_t R = static_cast<uint8_t>(p & 0xFFu);
+                uint8_t G = static_cast<uint8_t>((p >> 8) & 0xFFu);
+                uint8_t B = static_cast<uint8_t>((p >> 16) & 0xFFu);
+                dstRgb[x * 3]     = R;
+                dstRgb[x * 3 + 1] = G;
+                dstRgb[x * 3 + 2] = B;
+                dstLum[x] = static_cast<uint8_t>((77 * R + 150 * G + 29 * B) >> 8);
+            }
+        }
+    });
+
+    AndroidBitmap_unlockPixels(env, inBitmap);
+    s->frames.push_back(std::move(f));
+    LOGI("Added pure RGB JPEG frame #%zu (%dx%d)", s->frames.size(), bw, bh);
+    return JNI_TRUE;
 }
 
 JNIEXPORT jboolean JNICALL

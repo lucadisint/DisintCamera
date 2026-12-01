@@ -478,7 +478,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     warmth = warmth,
                     timerSeconds = timerSeconds,
                     deviceOrientationDeg = deviceOrientationDeg,
-                    saveBrackets = saveBrackets
+                    saveBrackets = saveBrackets,
+                    useHardwareAi = isAutoBestMode
                 ) { stepMsg ->
                     runOnUiThread { showBanner(stepMsg) }
                 }

@@ -5,10 +5,9 @@ import android.content.ContentValues
 import android.content.Context
 import android.graphics.*
 import android.hardware.camera2.*
+import android.hardware.camera2.params.ExtensionSessionConfiguration
 import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.camera2.params.OutputConfiguration
-import android.hardware.camera2.params.SessionConfiguration
-import android.media.Image
 import android.media.ImageReader
 import android.net.Uri
 import android.os.Build
@@ -20,9 +19,11 @@ import android.util.Range
 import android.util.Size
 import android.view.Surface
 import android.view.TextureView
+import androidx.annotation.RequiresApi
 import androidx.exifinterface.media.ExifInterface
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -31,28 +32,19 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
-import kotlin.math.pow
 import kotlin.math.roundToInt
 
 enum class CaptureMode(val label: String, val desc: String) {
-    HDR3("HDR 3", "Alba / Tramonto (-1.7 / 0 / +1.7 EV)"),
-    HDR5("HDR 5", "Controluce Estremo (-2.4 .. +2.4 EV)"),
-    NIGHT("NOTTE", "Città di Notte (Stacking 5× anti-rumore)"),
-    PRO("PRO", "Super-Clean 4× Max-JPG 100%")
+    HDR3("HDR 3", "Bracketing 3 scatti (-1.7 / 0 / +1.7 EV)"),
+    HDR5("HDR 5", "Bracketing 5 scatti (-2 / -1 / 0 / +1 / +2 EV)"),
+    NIGHT("NOTTE", "Samsung Night AI / Low-Light Pro"),
+    PRO("PRO", "Full-ISP Max-JPG 100% (0.6×–10× Ottico)")
 }
 
 data class SavedPhotoResult(
     val uri: Uri,
     val thumbnail: Bitmap,
     val summary: String
-)
-
-private data class PhysicalLensInfo(
-    val zoomStop: Float,
-    val cameraId: String,
-    val isStandaloneCamera: Boolean,
-    val eq35mm: Float,
-    val label: String
 )
 
 class CameraController(
@@ -65,35 +57,34 @@ class CameraController(
     private var bgThread: HandlerThread? = null
     private var bgHandler: Handler? = null
 
-    private var logicalBackId: String = "0"
-    private var activeCameraId: String = "0"
-    private var boundPhysicalId: String? = null
+    private var cameraId: String = "0"
     private var characteristics: CameraCharacteristics? = null
     private var cameraDevice: CameraDevice? = null
     private var captureSession: CameraCaptureSession? = null
     private var previewBuilder: CaptureRequest.Builder? = null
-    private var imageReader: ImageReader? = null
-
-    // Mappa reale delle ottiche fisiche S23 Ultra (0.6x, 1x, 3x, 10x)
-    private val physicalLenses = mutableMapOf<Float, PhysicalLensInfo>()
-    private val failedPhysicalBindings = mutableSetOf<String>()
-    @Volatile private var activeLensTag: String = "1×"
+    private var previewSurface: Surface? = null
+    private var jpegReader: ImageReader? = null
 
     private var captureSize: Size = Size(4000, 3000)
     private var previewSize: Size = Size(1440, 1080)
     private var sensorOrientation: Int = 90
 
-    // Range hardware reali del dispositivo (es. S23 Ultra)
-    private var expTimeRange: Range<Long> = Range(100_000L, 1_000_000_000L)
-    private var isoRange: Range<Int> = Range(50, 3200)
-    private var postRawBoostRange: Range<Int> = Range(100, 100)
+    // Range hardware e Samsung Camera2 Extensions (API 31+)
     private var evRange: Range<Int> = Range(-20, 20)
     private var evStep: Float = 0.1f
     private var zoomRange: Range<Float> = Range(0.6f, 10.0f)
-    private var supportsManualSensor: Boolean = false
-    private var supportsManualFocus: Boolean = false
+    private var lowIsoFpsRange: Range<Int>? = null
     private var supportsOis: Boolean = false
     private var activeArray: Rect = Rect(0, 0, 4000, 3000)
+
+    var supportsExtHdr: Boolean = false
+        private set
+    var supportsExtNight: Boolean = false
+        private set
+    private var extHdrJpegSize: Size? = null
+    private var extNightJpegSize: Size? = null
+    private var extHdrPrevSize: Size? = null
+    private var extNightPrevSize: Size? = null
 
     // Stato live aggiornato dal preview
     @Volatile var currentZoom: Float = 1.0f
@@ -103,15 +94,13 @@ class CameraController(
         private set
     @Volatile var lastIso: Int = 100
         private set
-    @Volatile private var lastPostRawBoost: Int = 100
-    @Volatile private var lastFocusDistance: Float = -1f
+    @Volatile private var lastAeState: Int = CaptureResult.CONTROL_AE_STATE_INACTIVE
+    @Volatile private var previewFrameCounter: Long = 0L
     @Volatile private var isCapturing: Boolean = false
 
-    // Coda sincrona per cattura frame YUV durante lo scatto
-    @Volatile private var activeSessionPtr: Long = 0L
-    @Volatile private var expectedFrames: Int = 0
-    @Volatile private var receivedFrames: Int = 0
-    @Volatile private var captureLatch: CountDownLatch? = null
+    // Ricezione sincrona JPEG durante lo scatto standard/bracket
+    @Volatile private var pendingJpegBytes: ByteArray? = null
+    @Volatile private var jpegLatch: CountDownLatch? = null
 
     fun startBackground() {
         if (bgThread == null) {
@@ -130,183 +119,76 @@ class CameraController(
 
     fun getAvailableZoomStops(): List<Float> {
         val candidates = listOf(0.6f, 1.0f, 3.0f, 10.0f)
-        return candidates.filter { z ->
-            physicalLenses.containsKey(z) || (z >= zoomRange.lower - 0.05f && z <= zoomRange.upper + 0.05f)
-        }.ifEmpty { listOf(1.0f) }
+        return candidates.filter { it >= zoomRange.lower - 0.05f && it <= zoomRange.upper + 0.05f }
+            .ifEmpty { listOf(1.0f) }
+    }
+
+    fun selectZoom(z: Float) {
+        currentZoom = z.coerceIn(zoomRange.lower, zoomRange.upper)
+        updatePreviewRequest()
     }
 
     @SuppressLint("MissingPermission")
     fun openCamera() {
         startBackground()
         val chosenId = pickBestBackCamera() ?: return
-        logicalBackId = chosenId
-        discoverOpticalLenses(chosenId)
-        openTargetCamera(logicalBackId, physicalSubId = null, applyLogicalZoom = currentZoom)
-    }
-
-    /**
-     * Scopre tutte le ottiche posteriori fisiche (0.6x UW, 1x Wide, 3x Tele, 10x Periscopio)
-     * tramite focal length 35mm-equivalente, così su S23 Ultra il 10× e il 3× usano davvero le lenti ottiche!
-     */
-    private fun discoverOpticalLenses(mainLogicalId: String) {
-        physicalLenses.clear()
-        val mainChars = cameraManager.getCameraCharacteristics(mainLogicalId)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            mainChars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)?.let { zoomRange = it }
-        }
-
-        val standaloneIds = cameraManager.cameraIdList.toSet()
-        val candidateIds = linkedSetOf<Pair<String, Boolean>>()
-        // 1. Sub-camere fisiche dichiarate dentro la camera logica principale
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            for (pid in mainChars.physicalCameraIds) {
-                candidateIds.add(pid to standaloneIds.contains(pid))
-            }
-        }
-        // 2. Eventuali fotocamere posteriori esposte direttamente in cameraIdList
-        for (id in standaloneIds) {
-            if (id == mainLogicalId) continue
-            try {
-                val c = cameraManager.getCameraCharacteristics(id)
-                if (c.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK) {
-                    candidateIds.add(id to true)
-                }
-            } catch (_: Exception) {}
-        }
-
-        for ((id, isStandalone) in candidateIds) {
-            try {
-                val c = cameraManager.getCameraCharacteristics(id)
-                val focal = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: continue
-                val sensorSize = c.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE) ?: continue
-                if (sensorSize.width <= 0.1f) continue
-                val eq35 = focal * (36f / sensorSize.width)
-                val stop = when {
-                    eq35 < 18f -> 0.6f
-                    eq35 in 18f..36f -> 1.0f
-                    eq35 in 45f..125f -> 3.0f
-                    eq35 > 140f -> 10.0f
-                    else -> continue
-                }
-                val lbl = when (stop) {
-                    0.6f -> "0.6× Ottico"
-                    1.0f -> "1× Ottico"
-                    3.0f -> "3× Ottico"
-                    else -> "10× Periscopio"
-                }
-                val existing = physicalLenses[stop]
-                // Preferisce standalone se disponibile, altrimenti physical sub-camera
-                if (existing == null || (!existing.isStandaloneCamera && isStandalone)) {
-                    physicalLenses[stop] = PhysicalLensInfo(stop, id, isStandalone, eq35, lbl)
-                }
-            } catch (_: Exception) {}
-        }
-    }
-
-    /**
-     * Seleziona uno stop ottico (0.6x / 1x / 3x / 10x): se il sensore fisico dedicato è accessibile,
-     * aggancia direttamente quella lente ottica (niente crop digitale 10x rumoroso dal 1x!).
-     */
-    fun selectZoom(z: Float) {
-        currentZoom = z
-        if (isCapturing) return
-        val lens = physicalLenses[z]
-
-        // Per 1x usa sempre la camera logica principale (miglior stabilità + OIS + pieno range zoom)
-        if (abs(z - 1.0f) < 0.1f || lens == null || failedPhysicalBindings.contains(lens.cameraId)) {
-            activeLensTag = if (z < 1f) String.format(Locale.US, "%.1f×", z) else "${z.toInt()}×"
-            if (activeCameraId != logicalBackId || boundPhysicalId != null) {
-                openTargetCamera(logicalBackId, physicalSubId = null, applyLogicalZoom = z)
-            } else {
-                updatePreviewRequest()
-            }
-            return
-        }
-
-        // Per 0.6x / 3x / 10x prova ad agganciare la lente ottica fisica reale!
-        activeLensTag = lens.label
-        if (lens.isStandaloneCamera) {
-            if (activeCameraId != lens.cameraId) {
-                openTargetCamera(lens.cameraId, physicalSubId = null, applyLogicalZoom = 1.0f)
-            }
-        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            if (activeCameraId != logicalBackId || boundPhysicalId != lens.cameraId) {
-                openTargetCamera(logicalBackId, physicalSubId = lens.cameraId, applyLogicalZoom = 1.0f)
-            }
-        } else {
-            updatePreviewRequest()
-        }
-    }
-
-    @SuppressLint("MissingPermission")
-    private fun openTargetCamera(targetOpenId: String, physicalSubId: String?, applyLogicalZoom: Float) {
-        closeCamera()
-        activeCameraId = targetOpenId
-        boundPhysicalId = physicalSubId
-
-        val charId = physicalSubId ?: targetOpenId
-        val chars = try {
-            cameraManager.getCameraCharacteristics(charId)
-        } catch (_: Exception) {
-            cameraManager.getCameraCharacteristics(targetOpenId)
-        }
+        cameraId = chosenId
+        val chars = cameraManager.getCameraCharacteristics(chosenId)
         characteristics = chars
         sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
         activeArray = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: Rect(0, 0, 4000, 3000)
 
-        chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)?.let { expTimeRange = it }
-        chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)?.let { isoRange = it }
-        chars.get(CameraCharacteristics.CONTROL_POST_RAW_SENSITIVITY_BOOST_RANGE)?.let { postRawBoostRange = it }
         chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)?.let { evRange = it }
         chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.let { evStep = it.toFloat() }
-        if (physicalSubId == null && targetOpenId == logicalBackId && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)?.let { zoomRange = it }
         }
 
-        val caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
-        supportsManualSensor = caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR)
-        val minFocus = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
-        supportsManualFocus = minFocus > 0f
+        // Sceglie un range FPS con minimo basso (es. [10, 30] o [15, 30]): evita che il preview forzi
+        // 60fps e faccia schizzare gli ISO a 3000+ in interni ben illuminati!
+        val fpsRanges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+        lowIsoFpsRange = fpsRanges
+            ?.filter { it.upper == 30 }
+            ?.minByOrNull { it.lower }
+            ?: fpsRanges?.minByOrNull { it.lower }
 
         val oisModes = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION) ?: IntArray(0)
         supportsOis = oisModes.contains(CameraCharacteristics.LENS_OPTICAL_STABILIZATION_MODE_ON)
 
         val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
         if (map != null) {
-            val yuvSizes = map.getOutputSizes(ImageFormat.YUV_420_888)?.toList() ?: emptyList()
-            captureSize = yuvSizes
-                .filter { s ->
-                    val r = s.width.toFloat() / s.height.toFloat()
-                    abs(r - 4f / 3f) < 0.08f && s.width * s.height <= 16_000_000
-                }
-                .maxByOrNull { it.width * it.height }
-                ?: yuvSizes.filter { it.width * it.height <= 16_000_000 }.maxByOrNull { it.width * it.height }
-                ?: Size(4000, 3000)
+            // Massima risoluzione 4:3 JPEG (12 MP nativi su S23 Ultra con pieno ISP multi-frame hardware!)
+            val jpegSizes = map.getOutputSizes(ImageFormat.JPEG)?.toList() ?: emptyList()
+            captureSize = pickBest43Size(jpegSizes, maxPixels = 16_000_000) ?: Size(4000, 3000)
 
             val prevSizes = map.getOutputSizes(SurfaceTexture::class.java)?.toList() ?: emptyList()
-            previewSize = prevSizes
-                .filter { s ->
-                    val r = s.width.toFloat() / s.height.toFloat()
-                    abs(r - 4f / 3f) < 0.08f && s.width <= 1920
-                }
-                .maxByOrNull { it.width * it.height }
-                ?: Size(1440, 1080)
+            previewSize = pickBest43Size(prevSizes, maxWidth = 1920) ?: Size(1440, 1080)
         }
 
-        imageReader?.close()
-        // maxImages = 8 + acquireNextImage(): garantisce captureBurst ultra-veloce senza mai perdere un frame!
-        imageReader = ImageReader.newInstance(captureSize.width, captureSize.height, ImageFormat.YUV_420_888, 8).apply {
+        // Verifica supporto Samsung Camera2 Extensions ufficiali (EXTENSION_NIGHT e EXTENSION_HDR)
+        detectSamsungExtensions(chosenId)
+
+        jpegReader?.close()
+        jpegReader = ImageReader.newInstance(captureSize.width, captureSize.height, ImageFormat.JPEG, 3).apply {
             setOnImageAvailableListener({ reader ->
-                val img = try { reader.acquireNextImage() } catch (_: Exception) { null } ?: return@setOnImageAvailableListener
-                handleIncomingYuv(img)
+                val img = try { reader.acquireLatestImage() } catch (_: Exception) { null } ?: return@setOnImageAvailableListener
+                try {
+                    val buf = img.planes[0].buffer
+                    val bytes = ByteArray(buf.remaining())
+                    buf.get(bytes)
+                    pendingJpegBytes = bytes
+                    jpegLatch?.countDown()
+                } finally {
+                    img.close()
+                }
             }, bgHandler)
         }
 
         try {
-            cameraManager.openCamera(targetOpenId, object : CameraDevice.StateCallback() {
+            cameraManager.openCamera(cameraId, object : CameraDevice.StateCallback() {
                 override fun onOpened(camera: CameraDevice) {
                     cameraDevice = camera
-                    createPreviewSession(physicalSubId, applyLogicalZoom)
+                    createRegularPreviewSession()
                 }
 
                 override fun onDisconnected(camera: CameraDevice) {
@@ -317,23 +199,50 @@ class CameraController(
                 override fun onError(camera: CameraDevice, error: Int) {
                     camera.close()
                     cameraDevice = null
-                    // Se l'apertura diretta di una lente fisica fallisce, torna automaticamente alla logica!
-                    if (targetOpenId != logicalBackId) {
-                        failedPhysicalBindings.add(targetOpenId)
-                        openTargetCamera(logicalBackId, physicalSubId = null, applyLogicalZoom = currentZoom)
-                    } else {
-                        onStatus("Errore apertura fotocamera ($error)")
-                    }
+                    onStatus("Errore apertura fotocamera ($error)")
                 }
             }, bgHandler)
         } catch (e: Exception) {
-            if (targetOpenId != logicalBackId) {
-                failedPhysicalBindings.add(targetOpenId)
-                openTargetCamera(logicalBackId, physicalSubId = null, applyLogicalZoom = currentZoom)
-            } else {
-                onStatus("Impossibile aprire fotocamera: ${e.message}")
-            }
+            onStatus("Impossibile aprire fotocamera: ${e.message}")
         }
+    }
+
+    private fun detectSamsungExtensions(id: String) {
+        supportsExtHdr = false
+        supportsExtNight = false
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+        try {
+            val extChars = cameraManager.getCameraExtensionCharacteristics(id)
+            val exts = extChars.supportedExtensions
+            if (exts.contains(CameraExtensionCharacteristics.EXTENSION_HDR)) {
+                val jSizes = extChars.getExtensionSupportedSizes(CameraExtensionCharacteristics.EXTENSION_HDR, ImageFormat.JPEG)
+                val pSizes = extChars.getExtensionSupportedSizes(CameraExtensionCharacteristics.EXTENSION_HDR, SurfaceTexture::class.java)
+                extHdrJpegSize = pickBest43Size(jSizes, maxPixels = 16_000_000) ?: jSizes.maxByOrNull { it.width * it.height }
+                extHdrPrevSize = pickBest43Size(pSizes, maxWidth = 1920) ?: previewSize
+                supportsExtHdr = extHdrJpegSize != null
+            }
+            if (exts.contains(CameraExtensionCharacteristics.EXTENSION_NIGHT)) {
+                val jSizes = extChars.getExtensionSupportedSizes(CameraExtensionCharacteristics.EXTENSION_NIGHT, ImageFormat.JPEG)
+                val pSizes = extChars.getExtensionSupportedSizes(CameraExtensionCharacteristics.EXTENSION_NIGHT, SurfaceTexture::class.java)
+                extNightJpegSize = pickBest43Size(jSizes, maxPixels = 16_000_000) ?: jSizes.maxByOrNull { it.width * it.height }
+                extNightPrevSize = pickBest43Size(pSizes, maxWidth = 1920) ?: previewSize
+                supportsExtNight = extNightJpegSize != null
+            }
+        } catch (_: Exception) {
+            supportsExtHdr = false
+            supportsExtNight = false
+        }
+    }
+
+    private fun pickBest43Size(sizes: List<Size>, maxPixels: Int = Int.MAX_VALUE, maxWidth: Int = Int.MAX_VALUE): Size? {
+        return sizes
+            .filter { s ->
+                val r = s.width.toFloat() / s.height.toFloat()
+                abs(r - 4f / 3f) < 0.08f && s.width * s.height <= maxPixels && s.width <= maxWidth
+            }
+            .maxByOrNull { it.width * it.height }
+            ?: sizes.filter { it.width * it.height <= maxPixels && it.width <= maxWidth }
+                .maxByOrNull { it.width * it.height }
     }
 
     private fun pickBestBackCamera(): String? {
@@ -346,103 +255,85 @@ class CameraController(
         return cameraManager.cameraIdList.firstOrNull()
     }
 
-    private fun createPreviewSession(physicalSubId: String?, applyLogicalZoom: Float) {
+    private fun createRegularPreviewSession(onReady: (() -> Unit)? = null) {
         val device = cameraDevice ?: return
         val st = textureView.surfaceTexture ?: return
-        val ir = imageReader ?: return
+        val jr = jpegReader ?: return
 
         st.setDefaultBufferSize(previewSize.width, previewSize.height)
-        val previewSurface = Surface(st)
+        previewSurface?.release()
+        val pSurf = Surface(st)
+        previewSurface = pSurf
 
         try {
             previewBuilder = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
-                addTarget(previewSurface)
+                addTarget(pSurf)
                 set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
                 set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
                 set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
                 set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+                lowIsoFpsRange?.let { set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
                 if (supportsOis) {
                     set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
                 }
             }
 
-            val stateCb = object : CameraCaptureSession.StateCallback() {
-                override fun onConfigured(session: CameraCaptureSession) {
-                    captureSession = session
-                    updatePreviewRequest(overrideZoom = if (physicalSubId != null || activeCameraId != logicalBackId) 1.0f else applyLogicalZoom)
-                }
-
-                override fun onConfigureFailed(session: CameraCaptureSession) {
-                    // Fallback trasparente se One UI rifiuta il binding fisico diretto di una sub-camera
-                    if (physicalSubId != null) {
-                        failedPhysicalBindings.add(physicalSubId)
-                        boundPhysicalId = null
-                        activeLensTag = if (currentZoom < 1f) String.format(Locale.US, "%.1f×", currentZoom) else "${currentZoom.toInt()}×"
-                        createPreviewSession(physicalSubId = null, applyLogicalZoom = currentZoom)
-                    } else {
-                        onStatus("Configurazione sessione Camera2 fallita")
+            @Suppress("DEPRECATION")
+            device.createCaptureSession(
+                listOf(pSurf, jr.surface),
+                object : CameraCaptureSession.StateCallback() {
+                    override fun onConfigured(session: CameraCaptureSession) {
+                        captureSession = session
+                        updatePreviewRequest()
+                        onReady?.invoke()
                     }
-                }
-            }
 
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && physicalSubId != null) {
-                val cfgPrev = OutputConfiguration(previewSurface).apply { setPhysicalCameraId(physicalSubId) }
-                val cfgYuv = OutputConfiguration(ir.surface).apply { setPhysicalCameraId(physicalSubId) }
-                val exec = Executor { r -> bgHandler?.post(r) }
-                val sessCfg = SessionConfiguration(
-                    SessionConfiguration.SESSION_REGULAR,
-                    listOf(cfgPrev, cfgYuv),
-                    exec,
-                    stateCb
-                )
-                device.createCaptureSession(sessCfg)
-            } else {
-                @Suppress("DEPRECATION")
-                device.createCaptureSession(listOf(previewSurface, ir.surface), stateCb, bgHandler)
-            }
+                    override fun onConfigureFailed(session: CameraCaptureSession) {
+                        onStatus("Configurazione sessione Camera2 fallita")
+                        onReady?.invoke()
+                    }
+                },
+                bgHandler
+            )
         } catch (e: Exception) {
-            if (physicalSubId != null) {
-                failedPhysicalBindings.add(physicalSubId)
-                boundPhysicalId = null
-                createPreviewSession(physicalSubId = null, applyLogicalZoom = currentZoom)
-            } else {
-                onStatus("Errore sessione: ${e.message}")
-            }
+            onStatus("Errore sessione: ${e.message}")
+            onReady?.invoke()
         }
     }
 
     private val previewCallback = object : CameraCaptureSession.CaptureCallback() {
         private var lastUiUpdate = 0L
         override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
+            previewFrameCounter++
+            result.get(CaptureResult.CONTROL_AE_STATE)?.let { lastAeState = it }
             if (isCapturing) return
+
             result.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { if (it > 0) lastExposureNs = it }
             result.get(CaptureResult.SENSOR_SENSITIVITY)?.let { if (it > 0) lastIso = it }
-            result.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST)?.let { if (it > 0) lastPostRawBoost = it }
-            result.get(CaptureResult.LENS_FOCUS_DISTANCE)?.let { if (it >= 0f) lastFocusDistance = it }
 
             val now = System.currentTimeMillis()
             if (now - lastUiUpdate > 350L) {
                 lastUiUpdate = now
                 val shutter = formatShutter(lastExposureNs)
                 val mp = ((captureSize.width * captureSize.height) / 1_000_000.0)
-                val resLabel = String.format(Locale.ITALY, "%s · %.0fMP%s", activeLensTag, mp, if (supportsOis) " OIS" else "")
+                val zLbl = if (currentZoom < 1f) String.format(Locale.US, "%.1f×", currentZoom) else "${currentZoom.toInt()}×"
+                val aiTag = if ((supportsExtHdr || supportsExtNight) && abs(currentZoom - 1.0f) < 0.15f) " ⚡AI" else ""
+                val resLabel = String.format(Locale.ITALY, "%s · %.0fMP%s", zLbl, mp, aiTag)
                 onTelemetry(shutter, lastIso, resLabel)
             }
         }
     }
 
-    fun updatePreviewRequest(overrideZoom: Float? = null) {
+    fun updatePreviewRequest(customEvSteps: Int? = null, lockAwb: Boolean? = null) {
         val session = captureSession ?: return
         val b = previewBuilder ?: return
         try {
-            val evSteps = (evBias / evStep).roundToInt().coerceIn(evRange.lower, evRange.upper)
+            val evSteps = customEvSteps ?: (evBias / evStep).roundToInt().coerceIn(evRange.lower, evRange.upper)
             b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, evSteps)
-            b.set(CaptureRequest.CONTROL_AE_LOCK, aeLocked)
-            b.set(CaptureRequest.CONTROL_AWB_LOCK, aeLocked)
+            b.set(CaptureRequest.CONTROL_AE_LOCK, if (customEvSteps != null) false else aeLocked)
+            b.set(CaptureRequest.CONTROL_AWB_LOCK, lockAwb ?: aeLocked)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                val targetZ = overrideZoom ?: if (boundPhysicalId != null || activeCameraId != logicalBackId) 1.0f else currentZoom
-                val z = targetZ.coerceIn(zoomRange.lower, zoomRange.upper)
-                b.set(CaptureRequest.CONTROL_ZOOM_RATIO, z)
+                b.set(CaptureRequest.CONTROL_ZOOM_RATIO, currentZoom.coerceIn(zoomRange.lower, zoomRange.upper))
             }
             session.setRepeatingRequest(b.build(), previewCallback, bgHandler)
         } catch (_: Exception) {}
@@ -473,68 +364,6 @@ class CameraController(
         } catch (_: Exception) {}
     }
 
-    private fun handleIncomingYuv(img: Image) {
-        try {
-            val ptr = activeSessionPtr
-            if (ptr != 0L && receivedFrames < expectedFrames) {
-                val planes = img.planes
-                if (planes.size >= 3) {
-                    HdrNative.addYuvFrame(
-                        ptr,
-                        planes[0].buffer,
-                        planes[1].buffer,
-                        planes[2].buffer,
-                        planes[0].rowStride,
-                        planes[1].rowStride,
-                        planes[1].pixelStride
-                    )
-                    receivedFrames++
-                    captureLatch?.countDown()
-                }
-            }
-        } finally {
-            img.close()
-        }
-    }
-
-    /**
-     * Calcola (exposureTimeNs, iso, postRawBoost) privilegiando SEMPRE ISO bassi + OIS Samsung S23 Ultra,
-     * preservando il CONTROL_POST_RAW_SENSITIVITY_BOOST del mirino!
-     */
-    private fun computeManualExposure(
-        baseExpNs: Long,
-        baseIsoVal: Int,
-        basePostBoost: Int,
-        deltaEv: Double,
-        longCapMs: Long
-    ): Triple<Long, Int, Int> {
-        val factor = 2.0.pow(deltaEv)
-        val clampedBoost = basePostBoost.coerceIn(postRawBoostRange.lower, postRawBoostRange.upper)
-        val boostCompensation = if (clampedBoost > 0) basePostBoost.toDouble() / clampedBoost.toDouble() else 1.0
-        val totalExposure = baseExpNs.toDouble() * baseIsoVal.toDouble() * boostCompensation * factor
-        val maxExpNs = (longCapMs * 1_000_000L).coerceAtMost(expTimeRange.upper)
-        val minExpNs = expTimeRange.lower
-
-        // Privilegia ISO basso (pulisce moltissimo il rumore!): calcola prima se riusciamo a scendere di ISO!
-        var iso = baseIsoVal
-        var boost = clampedBoost
-        var expNs = (totalExposure / iso).toLong()
-
-        if (expNs < minExpNs) {
-            expNs = minExpNs
-            iso = (totalExposure / expNs).roundToInt().coerceIn(isoRange.lower, isoRange.upper)
-        } else if (expNs > maxExpNs) {
-            expNs = maxExpNs
-            val neededIso = totalExposure / expNs
-            iso = neededIso.roundToInt().coerceIn(isoRange.lower, isoRange.upper)
-            if (neededIso > isoRange.upper && postRawBoostRange.upper > boost) {
-                val extra = neededIso / isoRange.upper.toDouble()
-                boost = (boost * extra).roundToInt().coerceIn(postRawBoostRange.lower, postRawBoostRange.upper)
-            }
-        }
-        return Triple(expNs.coerceIn(minExpNs, maxExpNs), iso.coerceIn(isoRange.lower, isoRange.upper), boost)
-    }
-
     suspend fun captureProPhoto(
         mode: CaptureMode,
         detailStrength: Float,
@@ -542,282 +371,496 @@ class CameraController(
         timerSeconds: Int,
         deviceOrientationDeg: Int,
         saveBrackets: Boolean = false,
+        useHardwareAi: Boolean = false,
         onStep: (String) -> Unit
     ): SavedPhotoResult? = withContext(Dispatchers.IO) {
         val device = cameraDevice ?: return@withContext null
-        val session = captureSession ?: return@withContext null
-        val ir = imageReader ?: return@withContext null
         if (isCapturing) return@withContext null
 
         isCapturing = true
         val t0 = System.currentTimeMillis()
-        val sessionPtr = HdrNative.createSession(captureSize.width, captureSize.height)
-        activeSessionPtr = sessionPtr
+        val jpegRotation = (sensorOrientation + deviceOrientationDeg) % 360
+        val isMain1x = abs(currentZoom - 1.0f) < 0.15f
 
         try {
-            // PRO ora scatta una raffica ultra-veloce 4× Super-Clean per abbattere il rumore anche a 3×/10×!
-            val evOffsets: List<Double> = when (mode) {
-                CaptureMode.HDR3 -> listOf(-1.6, 0.0, +1.6)
-                CaptureMode.HDR5 -> listOf(-2.2, -1.1, 0.0, +1.1, +2.2)
-                CaptureMode.NIGHT -> listOf(0.0, 0.0, 0.0, 0.0, 0.0)
-                CaptureMode.PRO -> listOf(0.0, 0.0, 0.0, 0.0)
-            }
-
-            expectedFrames = evOffsets.size
-            receivedFrames = 0
-
-            // Tempo massimo di scatto sicuro con OIS in base allo zoom attivo (più veloce su 10x per zero mosso!)
-            val longCapMs = when {
-                timerSeconds > 0 && mode == CaptureMode.NIGHT -> 450L
-                timerSeconds > 0 -> 300L
-                currentZoom >= 8f -> 45L   // 10× periscopio: tempi rapidi anti-micromosso!
-                currentZoom >= 2.5f -> 75L // 3× teleobiettivo
-                mode == CaptureMode.NIGHT -> 180L
-                else -> 140L
-            }
-
-            val baseExpSnap = lastExposureNs.coerceIn(expTimeRange.lower, expTimeRange.upper)
-            val baseIsoSnap = lastIso.coerceIn(isoRange.lower, isoRange.upper)
-            val baseBoostSnap = lastPostRawBoost.coerceAtLeast(100)
-            val lockedFocusDist = lastFocusDistance
-            val useLogicalZoom = (boundPhysicalId == null && activeCameraId == logicalBackId)
-            val reqZoom = if (useLogicalZoom) currentZoom.coerceIn(zoomRange.lower, zoomRange.upper) else 1.0f
-
-            // 1. Ferma il repeating preview prima della raffica (niente interferenze ZSL/AE)
-            try { session.stopRepeating() } catch (_: Exception) {}
-            Thread.sleep(30L)
-
-            // 2. Costruisce TUTTI i CaptureRequest della raffica con FUOCO BLOCCATO (zero focus breathing!)
-            val requests = mutableListOf<CaptureRequest>()
-            for (dEv in evOffsets) {
-                val req = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
-                    addTarget(ir.surface)
-                    set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
-                    set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
-                    set(CaptureRequest.CONTROL_AWB_LOCK, true)
-
-                    // BLOCCO FUOCO ASSOLUTO durante il burst: elimina il micro-mosso da focus breathing!
-                    if (supportsManualFocus && lockedFocusDist >= 0f) {
-                        set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
-                        set(CaptureRequest.LENS_FOCUS_DISTANCE, lockedFocusDist)
-                    } else {
-                        set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
-                        set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
-                    }
-
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        set(CaptureRequest.CONTROL_ENABLE_ZSL, false)
-                    }
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                        set(CaptureRequest.CONTROL_ZOOM_RATIO, reqZoom)
-                    }
-                    if (supportsOis) {
-                        set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
-                    }
-
-                    set(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE, CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY)
-                    set(CaptureRequest.HOT_PIXEL_MODE, CaptureRequest.HOT_PIXEL_MODE_HIGH_QUALITY)
-                    set(CaptureRequest.SHADING_MODE, CaptureRequest.SHADING_MODE_HIGH_QUALITY)
-                    set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_HIGH_QUALITY)
-                    set(
-                        CaptureRequest.EDGE_MODE,
-                        if (mode == CaptureMode.NIGHT) CaptureRequest.EDGE_MODE_FAST
-                        else CaptureRequest.EDGE_MODE_HIGH_QUALITY
-                    )
-                    set(
-                        CaptureRequest.NOISE_REDUCTION_MODE,
-                        if (mode == CaptureMode.NIGHT) CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL
-                        else CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
-                    )
-
-                    if (supportsManualSensor && (mode == CaptureMode.HDR3 || mode == CaptureMode.HDR5 || mode == CaptureMode.NIGHT)) {
-                        set(CaptureRequest.CONTROL_CAPTURE_INTENT, CaptureRequest.CONTROL_CAPTURE_INTENT_MANUAL)
-                        set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
-                        val (expNs, iso, boost) = computeManualExposure(baseExpSnap, baseIsoSnap, baseBoostSnap, dEv, longCapMs)
-                        set(CaptureRequest.SENSOR_EXPOSURE_TIME, expNs)
-                        set(CaptureRequest.SENSOR_SENSITIVITY, iso)
-                        if (postRawBoostRange.upper > postRawBoostRange.lower || boost != 100) {
-                            set(CaptureRequest.CONTROL_POST_RAW_SENSITIVITY_BOOST, boost)
-                        }
-                    } else {
-                        // PRO 4× Super-Clean usa AE hardware bloccato: lascia al sensore S23 Ultra il miglior ISP!
-                        set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
-                        set(CaptureRequest.CONTROL_AE_LOCK, true)
-                        val steps = ((evBias + dEv.toFloat()) / evStep).roundToInt().coerceIn(evRange.lower, evRange.upper)
-                        set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, steps)
-                    }
-                }.build()
-                requests.add(req)
-            }
-
-            // 3. Lancia l'intera raffica con captureBurst atomico (~4x più veloce = zero vibrazioni!)
-            onStep("Raffica rapida $expectedFrames scatti (${mode.label})…")
-            val burstLatch = CountDownLatch(expectedFrames)
-            captureLatch = burstLatch
-            val actualShutters = mutableListOf<String>()
-            val burstCb = object : CameraCaptureSession.CaptureCallback() {
-                override fun onCaptureCompleted(s: CameraCaptureSession, r: CaptureRequest, res: TotalCaptureResult) {
-                    val exp = res.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
-                    if (exp > 0L) synchronized(actualShutters) { actualShutters.add(formatShutter(exp)) }
-                }
-            }
-            session.captureBurst(requests, burstCb, bgHandler)
-            // Attesa generosa per completare tutta la raffica; anche se un frame ritarda, prosegue con quelli ricevuti!
-            burstLatch.await(5500, TimeUnit.MILLISECONDS)
-
-            // Rete di sicurezza assoluta: se 0 frame arrivati, scatta 1 frame AE auto garantito
-            if (receivedFrames == 0) {
-                onStep("Recupero scatto automatico…")
-                val fallbackReq = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
-                    addTarget(ir.surface)
-                    set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
-                    set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                        set(CaptureRequest.CONTROL_ZOOM_RATIO, reqZoom)
-                    }
-                }.build()
-                val fbLatch = CountDownLatch(1)
-                captureLatch = fbLatch
-                expectedFrames = 1
-                session.capture(fallbackReq, null, bgHandler)
-                fbLatch.await(3500, TimeUnit.MILLISECONDS)
-            }
-
-            if (receivedFrames == 0) {
-                throw IllegalStateException("Sensore occupato, riprova lo scatto")
-            }
-
-            val meanLums = HdrNative.getFrameMeanLums(sessionPtr)
-            val rotation = (sensorOrientation + deviceOrientationDeg) % 360
-
-            // Salva singoli scatti AEB se richiesto dall'utente
-            if (saveBrackets && receivedFrames > 1 && (mode == CaptureMode.HDR3 || mode == CaptureMode.HDR5)) {
-                val tsBatch = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-                val rawSingle = Bitmap.createBitmap(captureSize.width, captureSize.height, Bitmap.Config.ARGB_8888)
-                try {
-                    for (k in 0 until receivedFrames) {
-                        onStep("Salvo scatto AEB ${k + 1}/$receivedFrames…")
-                        if (HdrNative.exportFrameToBitmap(sessionPtr, k, rawSingle)) {
-                            val rotated = rotateBitmap(rawSingle, rotation, recycleSrc = false)
-                            val evStr = if (k < evOffsets.size) String.format(Locale.US, "%+.1fEV", evOffsets[k]) else "F${k + 1}"
-                            saveJpegMaxQuality(rotated, mode, baseExpSnap, baseIsoSnap, customName = "DISINT_${mode.name}_${tsBatch}_B${k + 1}_${evStr}.jpg")
-                            if (rotated !== rawSingle) rotated.recycle()
-                        }
-                    }
-                } finally {
-                    rawSingle.recycle()
-                }
-            }
-
-            onStep(
+            // PERCORSO 1: Samsung Hardware AI Extensions (EXTENSION_NIGHT / EXTENSION_HDR) sulla lente 1x!
+            val targetExtMode: Int? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && isMain1x && !saveBrackets) {
                 when {
-                    receivedFrames == 1 -> "Sviluppo Max-Detail JPG 100%…"
-                    mode == CaptureMode.HDR3 || mode == CaptureMode.HDR5 -> "Fusione HDR anti-mosso C++ ($receivedFrames scatti)…"
-                    mode == CaptureMode.NIGHT -> "Night Stacking anti-rumore ($receivedFrames scatti)…"
-                    else -> "Super-Clean Stacking $receivedFrames× + Denoise…"
+                    mode == CaptureMode.NIGHT && supportsExtNight -> CameraExtensionCharacteristics.EXTENSION_NIGHT
+                    useHardwareAi && (mode == CaptureMode.HDR3 || mode == CaptureMode.HDR5) && supportsExtHdr -> CameraExtensionCharacteristics.EXTENSION_HDR
+                    else -> null
                 }
+            } else null
+
+            if (targetExtMode != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val extLabel = if (targetExtMode == CameraExtensionCharacteristics.EXTENSION_NIGHT) "⚡ Samsung Night AI" else "⚡ Samsung HDR AI"
+                val extJpeg = captureViaSamsungExtension(device, targetExtMode, jpegRotation, extLabel, onStep)
+                if (extJpeg != null) {
+                    return@withContext finalizeSingleJpeg(
+                        rawJpeg = extJpeg,
+                        mode = mode,
+                        engineLabel = extLabel,
+                        detailStrength = detailStrength,
+                        warmth = warmth,
+                        actualExpNs = lastExposureNs,
+                        actualIso = lastIso,
+                        t0 = t0,
+                        onStep = onStep
+                    )
+                }
+            }
+
+            // PERCORSO 2: Vero Bracketing Multi-Esposizione HDR 3 / HDR 5 su JPEG 100% con AE Hardware (ISO bassi!)
+            if (mode == CaptureMode.HDR3 || mode == CaptureMode.HDR5) {
+                val offsets = if (mode == CaptureMode.HDR3) listOf(-1.6f, 0.0f, +1.6f)
+                              else listOf(-2.0f, -1.0f, 0.0f, +1.0f, +2.0f)
+                return@withContext captureAeBracketHdr(
+                    device = device,
+                    mode = mode,
+                    evOffsets = offsets,
+                    detailStrength = detailStrength,
+                    warmth = warmth,
+                    jpegRotation = jpegRotation,
+                    saveBrackets = saveBrackets,
+                    t0 = t0,
+                    onStep = onStep
+                )
+            }
+
+            // PERCORSO 3: Full-ISP Samsung Still JPEG 100% (PRO 0.6× / 1× / 3× / 10× Ottico & fallback NOTTE)
+            onStep("Scatto Full-ISP Samsung JPG 100%…")
+            val (jpegBytes, shotExp, shotIso) = captureSingleStillJpeg(device, customEvSteps = null, jpegRotation = jpegRotation)
+                ?: throw IllegalStateException("Sensore occupato, riprova lo scatto")
+
+            val zLbl = if (currentZoom < 1f) String.format(Locale.US, "%.1f×", currentZoom) else "${currentZoom.toInt()}×"
+            finalizeSingleJpeg(
+                rawJpeg = jpegBytes,
+                mode = mode,
+                engineLabel = "${mode.label} $zLbl · ISO $shotIso",
+                detailStrength = detailStrength,
+                warmth = warmth,
+                actualExpNs = shotExp,
+                actualIso = shotIso,
+                t0 = t0,
+                onStep = onStep
             )
-
-            val rawBmp = Bitmap.createBitmap(captureSize.width, captureSize.height, Bitmap.Config.ARGB_8888)
-            val nativeMode = when (mode) {
-                CaptureMode.HDR3, CaptureMode.HDR5 -> HdrNative.MODE_MERTENS_HDR
-                CaptureMode.NIGHT -> HdrNative.MODE_NIGHT_STACK
-                CaptureMode.PRO -> HdrNative.MODE_PRO_SINGLE
-            }
-
-            val fusedOk = HdrNative.processToBitmap(sessionPtr, nativeMode, detailStrength, warmth, baseIsoSnap, rawBmp)
-            if (!fusedOk) {
-                rawBmp.recycle()
-                throw IllegalStateException("Errore elaborazione HDR nativa")
-            }
-
-            val finalBmp = rotateBitmap(rawBmp, rotation, recycleSrc = true)
-
-            onStep("Salvataggio JPG Qualità 100% in Galleria…")
-            val savedUri = saveJpegMaxQuality(finalBmp, mode, baseExpSnap, baseIsoSnap)
-
-            val thumb = Bitmap.createScaledBitmap(finalBmp, 160, (160f * finalBmp.height / finalBmp.width).toInt().coerceAtLeast(120), true)
-            finalBmp.recycle()
-
-            val elapsed = (System.currentTimeMillis() - t0) / 1000.0
-            val bracketInfo = if (receivedFrames > 1 && meanLums.size > 1 && (mode == CaptureMode.HDR3 || mode == CaptureMode.HDR5)) {
-                val lumStr = meanLums.joinToString("·")
-                val shStr = synchronized(actualShutters) {
-                    if (actualShutters.size >= 2) " | ${actualShutters.first()}..${actualShutters.last()}" else ""
-                }
-                " [Luce:$lumStr$shStr]"
-            } else if (receivedFrames > 1) {
-                " [${receivedFrames}× Stack · $activeLensTag]"
-            } else ""
-            val aebTag = if (saveBrackets && receivedFrames > 1) " +AEB" else ""
-            val summary = String.format(Locale.ITALY, "✓ %s%s%s (%.1fs)", mode.label, aebTag, bracketInfo, elapsed)
-            SavedPhotoResult(savedUri, thumb, summary)
         } finally {
-            activeSessionPtr = 0L
-            captureLatch = null
-            HdrNative.releaseSession(sessionPtr)
             isCapturing = false
             updatePreviewRequest()
         }
     }
 
-    private fun rotateBitmap(src: Bitmap, rotation: Int, recycleSrc: Boolean): Bitmap {
-        if (rotation == 0) return src
-        val m = Matrix().apply { postRotate(rotation.toFloat()) }
-        val rotated = Bitmap.createBitmap(src, 0, 0, src.width, src.height, m, true)
-        if (recycleSrc) src.recycle()
+    /**
+     * Scatta attraverso Samsung CameraExtensionSession (Nightography / Hardware HDR)
+     * e ripristina automaticamente la sessione preview regolare al termine.
+     */
+    @RequiresApi(Build.VERSION_CODES.S)
+    private fun captureViaSamsungExtension(
+        device: CameraDevice,
+        extMode: Int,
+        jpegRotation: Int,
+        extLabel: String,
+        onStep: (String) -> Unit
+    ): ByteArray? {
+        val st = textureView.surfaceTexture ?: return null
+        val extSize = if (extMode == CameraExtensionCharacteristics.EXTENSION_NIGHT) extNightJpegSize else extHdrJpegSize
+        val extPrev = if (extMode == CameraExtensionCharacteristics.EXTENSION_NIGHT) extNightPrevSize else extHdrPrevSize
+        if (extSize == null || extPrev == null) return null
+
+        onStep("$extLabel: avvio chip NPU…")
+        try { captureSession?.close() } catch (_: Exception) {}
+        captureSession = null
+
+        var extSession: CameraExtensionSession? = null
+        var extReader: ImageReader? = null
+        var extPrevSurf: Surface? = null
+        var resultBytes: ByteArray? = null
+
+        try {
+            val imgLatch = CountDownLatch(1)
+            extReader = ImageReader.newInstance(extSize.width, extSize.height, ImageFormat.JPEG, 2).apply {
+                setOnImageAvailableListener({ r ->
+                    val img = try { r.acquireLatestImage() } catch (_: Exception) { null } ?: return@setOnImageAvailableListener
+                    try {
+                        val buf = img.planes[0].buffer
+                        val arr = ByteArray(buf.remaining())
+                        buf.get(arr)
+                        resultBytes = arr
+                        imgLatch.countDown()
+                    } finally {
+                        img.close()
+                    }
+                }, bgHandler)
+            }
+
+            st.setDefaultBufferSize(extPrev.width, extPrev.height)
+            extPrevSurf = Surface(st)
+
+            val cfgLatch = CountDownLatch(1)
+            val exec = Executor { r -> bgHandler?.post(r) }
+            val cfg = ExtensionSessionConfiguration(
+                extMode,
+                listOf(OutputConfiguration(extPrevSurf), OutputConfiguration(extReader.surface)),
+                exec,
+                object : CameraExtensionSession.StateCallback() {
+                    override fun onConfigured(session: CameraExtensionSession) {
+                        extSession = session
+                        cfgLatch.countDown()
+                    }
+
+                    override fun onConfigureFailed(session: CameraExtensionSession) {
+                        extSession = null
+                        cfgLatch.countDown()
+                    }
+                }
+            )
+            device.createExtensionSession(cfg)
+            cfgLatch.await(3000, TimeUnit.MILLISECONDS)
+
+            val sess = extSession ?: return null
+            val prevReq = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                addTarget(extPrevSurf)
+            }.build()
+            sess.setRepeatingRequest(prevReq, exec, object : CameraExtensionSession.ExtensionCaptureCallback() {})
+            Thread.sleep(280L)
+
+            val stillReq = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                addTarget(extReader.surface)
+                set(CaptureRequest.JPEG_QUALITY, 100.toByte())
+                set(CaptureRequest.JPEG_ORIENTATION, jpegRotation)
+            }.build()
+
+            onStep("$extLabel: tieni fermo…")
+            sess.capture(stillReq, exec, object : CameraExtensionSession.ExtensionCaptureCallback() {
+                override fun onCaptureStarted(s: CameraExtensionSession, r: CaptureRequest, ts: Long) {
+                    onStep("$extLabel: cattura multi-frame…")
+                }
+                override fun onCaptureProcessStarted(s: CameraExtensionSession, r: CaptureRequest) {
+                    onStep("$extLabel: elaborazione NPU…")
+                }
+                override fun onCaptureFailed(s: CameraExtensionSession, r: CaptureRequest) {
+                    imgLatch.countDown()
+                }
+            })
+            imgLatch.await(14000, TimeUnit.MILLISECONDS)
+        } catch (_: Exception) {
+            resultBytes = null
+        } finally {
+            try { extSession?.close() } catch (_: Exception) {}
+            try { extReader?.close() } catch (_: Exception) {}
+            try { extPrevSurf?.release() } catch (_: Exception) {}
+
+            // Ripristina sempre la sessione preview regolare prima di uscire!
+            val restoreLatch = CountDownLatch(1)
+            createRegularPreviewSession { restoreLatch.countDown() }
+            restoreLatch.await(2500, TimeUnit.MILLISECONDS)
+        }
+        return resultBytes
+    }
+
+    /**
+     * Scatta un singolo Still JPEG 100% attraverso il pieno ISP Samsung (multi-frame + 0.6x/1x/3x/10x ottico).
+     */
+    private fun captureSingleStillJpeg(
+        device: CameraDevice,
+        customEvSteps: Int?,
+        jpegRotation: Int
+    ): Triple<ByteArray, Long, Int>? {
+        val session = captureSession ?: return null
+        val jr = jpegReader ?: return null
+
+        val req = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+            addTarget(jr.surface)
+            set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+            set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+            set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+            set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+            if (customEvSteps != null) {
+                set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, customEvSteps)
+                set(CaptureRequest.CONTROL_AWB_LOCK, true)
+            } else {
+                val steps = (evBias / evStep).roundToInt().coerceIn(evRange.lower, evRange.upper)
+                set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, steps)
+                set(CaptureRequest.CONTROL_AE_LOCK, aeLocked)
+                set(CaptureRequest.CONTROL_AWB_LOCK, aeLocked)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                set(CaptureRequest.CONTROL_ZOOM_RATIO, currentZoom.coerceIn(zoomRange.lower, zoomRange.upper))
+            }
+            if (supportsOis) {
+                set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
+            }
+            set(CaptureRequest.JPEG_QUALITY, 100.toByte())
+            set(CaptureRequest.JPEG_ORIENTATION, jpegRotation)
+        }.build()
+
+        pendingJpegBytes = null
+        val latch = CountDownLatch(1)
+        jpegLatch = latch
+        var shotExp = lastExposureNs
+        var shotIso = lastIso
+
+        session.capture(req, object : CameraCaptureSession.CaptureCallback() {
+            override fun onCaptureCompleted(s: CameraCaptureSession, r: CaptureRequest, res: TotalCaptureResult) {
+                res.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { if (it > 0) shotExp = it }
+                res.get(CaptureResult.SENSOR_SENSITIVITY)?.let { if (it > 0) shotIso = it }
+            }
+        }, bgHandler)
+
+        latch.await(4500, TimeUnit.MILLISECONDS)
+        jpegLatch = null
+        val bytes = pendingJpegBytes ?: return null
+        return Triple(bytes, shotExp, shotIso)
+    }
+
+    /**
+     * Vero Bracketing Multi-Esposizione (HDR 3 / HDR 5) usando JPEG 100% + AE Hardware Samsung:
+     * ogni singolo frame ha ISO bassi, colori naturali e ottica 0.6×/1×/3×/10× reale!
+     */
+    private fun captureAeBracketHdr(
+        device: CameraDevice,
+        mode: CaptureMode,
+        evOffsets: List<Float>,
+        detailStrength: Float,
+        warmth: Float,
+        jpegRotation: Int,
+        saveBrackets: Boolean,
+        t0: Long,
+        onStep: (String) -> Unit
+    ): SavedPhotoResult {
+        val jpegs = mutableListOf<Pair<Float, ByteArray>>()
+        var midExp = lastExposureNs
+        var midIso = lastIso
+
+        for ((idx, dEv) in evOffsets.withIndex()) {
+            val targetEv = evBias + dEv
+            val steps = (targetEv / evStep).roundToInt().coerceIn(evRange.lower, evRange.upper)
+            onStep("Bracketing ${idx + 1}/${evOffsets.size} (${String.format(Locale.US, "%+.1f EV", dEv)})…")
+
+            // Imposta EV sul preview e attende che l'AE hardware Samsung converga in modo pulito (~200-350ms)
+            val startFrame = previewFrameCounter
+            updatePreviewRequest(customEvSteps = steps, lockAwb = idx > 0)
+            val waitStart = System.currentTimeMillis()
+            while (System.currentTimeMillis() - waitStart < 420L) {
+                Thread.sleep(30L)
+                val framesPassed = previewFrameCounter - startFrame
+                if (framesPassed >= 3 && (lastAeState == CaptureResult.CONTROL_AE_STATE_CONVERGED ||
+                                          lastAeState == CaptureResult.CONTROL_AE_STATE_LOCKED)) {
+                    break
+                }
+            }
+
+            val cap = captureSingleStillJpeg(device, customEvSteps = steps, jpegRotation = jpegRotation)
+            if (cap != null) {
+                jpegs.add(dEv to cap.first)
+                if (idx == evOffsets.size / 2) {
+                    midExp = cap.second
+                    midIso = cap.third
+                }
+            }
+        }
+
+        // Ripristina EV utente subito dopo la cattura
+        updatePreviewRequest()
+
+        if (jpegs.isEmpty()) {
+            throw IllegalStateException("Sensore occupato, riprova lo scatto")
+        }
+
+        // Se per qualsiasi motivo è arrivato 1 solo frame, salvalo pulito
+        if (jpegs.size == 1) {
+            return finalizeSingleJpeg(jpegs[0].second, mode, "${mode.label} · ISO $midIso", detailStrength, warmth, midExp, midIso, t0, onStep)
+        }
+
+        val tsBatch = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        var sessionPtr = 0L
+        var w = 0
+        var h = 0
+
+        try {
+            for ((k, pair) in jpegs.withIndex()) {
+                val (dEv, bytes) = pair
+                if (saveBrackets) {
+                    onStep("Salvo scatto AEB ${k + 1}/${jpegs.size}…")
+                    val evStr = String.format(Locale.US, "%+.1fEV", dEv)
+                    saveRawJpegBytes(bytes, "DISINT_${mode.name}_${tsBatch}_B${k + 1}_${evStr}.jpg", mode, midExp, midIso)
+                }
+                val bmp = decodeUprightBitmap(bytes) ?: continue
+                if (sessionPtr == 0L) {
+                    w = bmp.width
+                    h = bmp.height
+                    sessionPtr = HdrNative.createSession(w, h)
+                }
+                if (bmp.width == w && bmp.height == h) {
+                    HdrNative.addBitmapFrame(sessionPtr, bmp)
+                }
+                bmp.recycle()
+            }
+
+            if (sessionPtr == 0L || w <= 0 || h <= 0) {
+                throw IllegalStateException("Errore decodifica scatti HDR")
+            }
+
+            val meanLums = HdrNative.getFrameMeanLums(sessionPtr)
+            onStep("Fusione HDR Mertens C++ (${meanLums.size} scatti puliti)…")
+
+            val outBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            val ok = HdrNative.processToBitmap(sessionPtr, HdrNative.MODE_MERTENS_HDR, detailStrength, warmth, midIso, outBmp)
+            if (!ok) {
+                outBmp.recycle()
+                throw IllegalStateException("Errore fusione HDR")
+            }
+
+            onStep("Salvataggio JPG Qualità 100% in Galleria…")
+            val savedUri = saveBitmapJpegMaxQuality(outBmp, mode, midExp, midIso)
+            val thumb = Bitmap.createScaledBitmap(outBmp, 160, (160f * outBmp.height / outBmp.width).toInt().coerceAtLeast(120), true)
+            outBmp.recycle()
+
+            val elapsed = (System.currentTimeMillis() - t0) / 1000.0
+            val lumStr = if (meanLums.size > 1) " [Luce:${meanLums.joinToString("·")} · ISO $midIso]" else ""
+            val aebTag = if (saveBrackets) " +AEB" else ""
+            val summary = String.format(Locale.ITALY, "✓ %s%s%s (%.1fs)", mode.label, aebTag, lumStr, elapsed)
+            return SavedPhotoResult(savedUri, thumb, summary)
+        } finally {
+            if (sessionPtr != 0L) HdrNative.releaseSession(sessionPtr)
+        }
+    }
+
+    /**
+     * Sviluppa e salva uno scatto singolo (Samsung Night AI / Samsung HDR AI / Full-ISP PRO):
+     * se Neutro + Morbido salva i byte originali Samsung senza ricompressione!
+     * Altrimenti applica SOLO il tocco colore/nitidezza pulito e salva a JPG 100%.
+     */
+    private fun finalizeSingleJpeg(
+        rawJpeg: ByteArray,
+        mode: CaptureMode,
+        engineLabel: String,
+        detailStrength: Float,
+        warmth: Float,
+        actualExpNs: Long,
+        actualIso: Int,
+        t0: Long,
+        onStep: (String) -> Unit
+    ): SavedPhotoResult {
+        val needsFinishing = warmth > 0.05f || detailStrength > 0.25f
+
+        if (!needsFinishing) {
+            onStep("Salvataggio JPG 100% originale in Galleria…")
+            val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+            val uri = saveRawJpegBytes(rawJpeg, "DISINT_${mode.name}_${ts}.jpg", mode, actualExpNs, actualIso)
+            val thumb = decodeSmallThumb(rawJpeg)
+            val elapsed = (System.currentTimeMillis() - t0) / 1000.0
+            return SavedPhotoResult(uri, thumb, String.format(Locale.ITALY, "✓ %s · JPG 100%% (%.1fs)", engineLabel, elapsed))
+        }
+
+        onStep("Rifinitura colore/nitidezza JPG 100%…")
+        val bmp = decodeUprightBitmap(rawJpeg) ?: throw IllegalStateException("Errore lettura JPEG")
+        val sessionPtr = HdrNative.createSession(bmp.width, bmp.height)
+        try {
+            HdrNative.addBitmapFrame(sessionPtr, bmp)
+            val outBmp = Bitmap.createBitmap(bmp.width, bmp.height, Bitmap.Config.ARGB_8888)
+            bmp.recycle()
+
+            // Passa solo la parte delicata di sharpening (Samsung ISP ha già nitidezza di base!)
+            val subtleDetail = ((detailStrength - 0.15f).coerceAtLeast(0f)) * 0.55f
+            HdrNative.processToBitmap(sessionPtr, HdrNative.MODE_PRO_SINGLE, subtleDetail, warmth, actualIso, outBmp)
+
+            onStep("Salvataggio JPG Qualità 100% in Galleria…")
+            val uri = saveBitmapJpegMaxQuality(outBmp, mode, actualExpNs, actualIso)
+            val thumb = Bitmap.createScaledBitmap(outBmp, 160, (160f * outBmp.height / outBmp.width).toInt().coerceAtLeast(120), true)
+            outBmp.recycle()
+
+            val elapsed = (System.currentTimeMillis() - t0) / 1000.0
+            return SavedPhotoResult(uri, thumb, String.format(Locale.ITALY, "✓ %s · JPG 100%% (%.1fs)", engineLabel, elapsed))
+        } finally {
+            HdrNative.releaseSession(sessionPtr)
+        }
+    }
+
+    private fun decodeUprightBitmap(jpegBytes: ByteArray): Bitmap? {
+        val opts = BitmapFactory.Options().apply { inPreferredConfig = Bitmap.Config.ARGB_8888 }
+        val bmp = BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size, opts) ?: return null
+        val exifRot = try {
+            val exif = ExifInterface(ByteArrayInputStream(jpegBytes))
+            when (exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
+                ExifInterface.ORIENTATION_ROTATE_90 -> 90
+                ExifInterface.ORIENTATION_ROTATE_180 -> 180
+                ExifInterface.ORIENTATION_ROTATE_270 -> 270
+                else -> 0
+            }
+        } catch (_: Exception) { 0 }
+
+        if (exifRot == 0) return bmp
+        val m = Matrix().apply { postRotate(exifRot.toFloat()) }
+        val rotated = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+        bmp.recycle()
         return rotated
     }
 
-    private fun saveJpegMaxQuality(
-        bmp: Bitmap,
-        mode: CaptureMode,
-        expNs: Long,
-        iso: Int,
-        customName: String? = null
-    ): Uri {
-        val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-        val name = customName ?: "DISINT_${mode.name}_${ts}.jpg"
+    private fun decodeSmallThumb(jpegBytes: ByteArray): Bitmap {
+        val opts = BitmapFactory.Options().apply { inSampleSize = 16 }
+        val raw = BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size, opts)
+            ?: return Bitmap.createBitmap(120, 120, Bitmap.Config.ARGB_8888)
+        val exifRot = try {
+            val exif = ExifInterface(ByteArrayInputStream(jpegBytes))
+            when (exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
+                ExifInterface.ORIENTATION_ROTATE_90 -> 90
+                ExifInterface.ORIENTATION_ROTATE_180 -> 180
+                ExifInterface.ORIENTATION_ROTATE_270 -> 270
+                else -> 0
+            }
+        } catch (_: Exception) { 0 }
+        if (exifRot == 0) return raw
+        val m = Matrix().apply { postRotate(exifRot.toFloat()) }
+        val rot = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, m, true)
+        raw.recycle()
+        return rot
+    }
 
+    private fun saveRawJpegBytes(bytes: ByteArray, fileName: String, mode: CaptureMode, expNs: Long, iso: Int): Uri {
         val values = ContentValues().apply {
-            put(MediaStore.Images.Media.DISPLAY_NAME, name)
+            put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
             put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_DCIM}/DisintCamera")
                 put(MediaStore.Images.Media.IS_PENDING, 1)
             }
         }
-
         val resolver = context.contentResolver
         val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
             ?: throw IllegalStateException("Impossibile creare file in Galleria")
 
-        val jpegBytes = ByteArrayOutputStream(4 * 1024 * 1024).apply {
-            bmp.compress(Bitmap.CompressFormat.JPEG, 100, this)
-        }.toByteArray()
-
         resolver.openOutputStream(uri)?.use { out ->
-            out.write(jpegBytes)
+            out.write(bytes)
             out.flush()
         }
-
         try {
             resolver.openFileDescriptor(uri, "rw")?.use { pfd ->
                 val exif = ExifInterface(pfd.fileDescriptor)
-                exif.setAttribute(ExifInterface.TAG_MAKE, Build.MANUFACTURER)
-                exif.setAttribute(ExifInterface.TAG_MODEL, Build.MODEL)
-                exif.setAttribute(ExifInterface.TAG_SOFTWARE, "Disint Camera ${mode.label} Pro")
-                exif.setAttribute(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY, iso.toString())
-                exif.setAttribute(ExifInterface.TAG_EXPOSURE_TIME, (expNs / 1_000_000_000.0).toString())
+                exif.setAttribute(ExifInterface.TAG_SOFTWARE, "Disint Camera v2 ${mode.label}")
+                if (exif.getAttribute(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY).isNullOrEmpty()) {
+                    exif.setAttribute(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY, iso.toString())
+                }
+                if (exif.getAttribute(ExifInterface.TAG_EXPOSURE_TIME).isNullOrEmpty()) {
+                    exif.setAttribute(ExifInterface.TAG_EXPOSURE_TIME, (expNs / 1_000_000_000.0).toString())
+                }
                 exif.saveAttributes()
             }
         } catch (_: Exception) {}
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val done = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
-            resolver.update(uri, done, null, null)
+            resolver.update(uri, ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }, null, null)
         }
         return uri
+    }
+
+    private fun saveBitmapJpegMaxQuality(bmp: Bitmap, mode: CaptureMode, expNs: Long, iso: Int): Uri {
+        val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val name = "DISINT_${mode.name}_${ts}.jpg"
+        val jpegBytes = ByteArrayOutputStream(5 * 1024 * 1024).apply {
+            bmp.compress(Bitmap.CompressFormat.JPEG, 100, this)
+        }.toByteArray()
+        return saveRawJpegBytes(jpegBytes, name, mode, expNs, iso)
     }
 
     fun closeCamera() {
@@ -825,8 +868,10 @@ class CameraController(
         captureSession = null
         try { cameraDevice?.close() } catch (_: Exception) {}
         cameraDevice = null
-        try { imageReader?.close() } catch (_: Exception) {}
-        imageReader = null
+        try { jpegReader?.close() } catch (_: Exception) {}
+        jpegReader = null
+        try { previewSurface?.release() } catch (_: Exception) {}
+        previewSurface = null
     }
 
     private fun formatShutter(ns: Long): String {

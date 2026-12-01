@@ -23,6 +23,8 @@ object HdrNative {
         uvPixelStride: Int
     )
 
+    external fun addBitmapFrame(sessionPtr: Long, bitmap: Bitmap): Boolean
+
     external fun processToBitmap(
         sessionPtr: Long,
         mode: Int,
