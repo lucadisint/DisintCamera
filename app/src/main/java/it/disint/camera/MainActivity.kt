@@ -44,6 +44,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private lateinit var gridBtn: TextView
     private lateinit var warmthBtn: TextView
     private lateinit var detailBtn: TextView
+    private lateinit var aebBtn: TextView
 
     private lateinit var cameraController: CameraController
     private lateinit var sensorManager: SensorManager
@@ -51,8 +52,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
     private var selectedMode: CaptureMode = CaptureMode.HDR3
     private var timerSeconds: Int = 0 // 0, 2, 5
-    private var warmthLevel: Int = 1 // 0 = Neutro, 1 = Tramonto (+0.45), 2 = Caldo (+0.9)
-    private var detailLevel: Int = 1 // 0 = Morbido (0.25), 1 = Nitido (0.55), 2 = Ultra (0.85)
+    private var warmthLevel: Int = 1 // 0 = Neutro, 1 = Tramonto (+0.40), 2 = Caldo (+0.85)
+    private var detailLevel: Int = 1 // 0 = Morbido (0.15), 1 = Nitido (0.42), 2 = Ultra (0.72)
+    private var saveBrackets: Boolean = false
     private var lastSavedUri: Uri? = null
     private var isShooting: Boolean = false
     private var deviceOrientationDeg: Int = 0
@@ -117,7 +119,17 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             }
             showBanner(msg, autoHideMs = 2200L)
         }
-        listOf(timerBtn, gridBtn, warmthBtn, detailBtn).forEach { topBar.addView(it) }
+        aebBtn = makeTopChip("AEB") {
+            saveBrackets = !saveBrackets
+            refreshTopChips()
+            val msg = if (saveBrackets) {
+                "AEB+ ATTIVO: salva in Galleria sia l'HDR fuso sia i singoli scatti -EV / 0 / +EV"
+            } else {
+                "AEB+ disattivo: salva solo la foto finale fusa in Galleria"
+            }
+            showBanner(msg, autoHideMs = 2800L)
+        }
+        listOf(timerBtn, gridBtn, warmthBtn, detailBtn, aebBtn).forEach { topBar.addView(it) }
         root.addView(topBar)
 
         // Barra telemetria sensore live
@@ -407,7 +419,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                         delay(1000L)
                     }
                 }
-                val detail = when (detailLevel) { 0 -> 0.25f; 2 -> 0.85f; else -> 0.55f }
+                val detail = when (detailLevel) { 0 -> 0.15f; 2 -> 0.72f; else -> 0.42f }
                 val warmth = when (warmthLevel) { 0 -> 0.0f; 2 -> 0.85f; else -> 0.40f }
 
                 val res = cameraController.captureProPhoto(
@@ -415,7 +427,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     detailStrength = detail,
                     warmth = warmth,
                     timerSeconds = timerSeconds,
-                    deviceOrientationDeg = deviceOrientationDeg
+                    deviceOrientationDeg = deviceOrientationDeg,
+                    saveBrackets = saveBrackets
                 ) { stepMsg ->
                     runOnUiThread { showBanner(stepMsg) }
                 }
@@ -423,7 +436,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 if (res != null) {
                     lastSavedUri = res.uri
                     thumbView.setImageBitmap(res.thumbnail)
-                    showBanner(res.summary, autoHideMs = 3500L)
+                    showBanner(res.summary, autoHideMs = 5000L)
                 }
             } catch (e: Exception) {
                 showBanner("Errore scatto: ${e.message}", autoHideMs = 3500L)
@@ -449,16 +462,19 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         timerBtn.text = if (timerSeconds == 0) "⏱ 0s" else "⏱ ${timerSeconds}s"
         styleTopChip(timerBtn, timerSeconds > 0)
 
-        gridBtn.text = if (overlayView.showGrid) "⊞ Griglia" else "⊞ Off"
+        gridBtn.text = if (overlayView.showGrid) "⊞ Grid" else "⊞ Off"
         styleTopChip(gridBtn, overlayView.showGrid)
 
-        warmthBtn.text = when (warmthLevel) { 0 -> "☀ Neutro"; 2 -> "☀ Caldo+"; else -> "☀ Tramonto" }
+        warmthBtn.text = when (warmthLevel) { 0 -> "☀ Neutro"; 2 -> "☀ Caldo+"; else -> "☀ Tram." }
         styleTopChip(warmthBtn, warmthLevel > 0)
         overlayView.warmthPreviewAlpha = when (warmthLevel) { 0 -> 0; 2 -> 28; else -> 14 }
         overlayView.invalidate()
 
-        detailBtn.text = when (detailLevel) { 0 -> "✦ Morbido"; 2 -> "✦ Ultra"; else -> "✦ Nitido" }
+        detailBtn.text = when (detailLevel) { 0 -> "✦ Morb."; 2 -> "✦ Ultra"; else -> "✦ Nitido" }
         styleTopChip(detailBtn, detailLevel >= 1)
+
+        aebBtn.text = if (saveBrackets) "🎞 AEB+" else "🎞 AEB"
+        styleTopChip(aebBtn, saveBrackets)
     }
 
     private fun styleTopChip(tv: TextView, active: Boolean) {
@@ -469,11 +485,12 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private fun makeTopChip(label: String, onClick: () -> Unit): TextView = TextView(this).apply {
         text = label
         gravity = Gravity.CENTER
-        textSize = 11.5f
+        textSize = 10.5f
+        maxLines = 1
         typeface = Typeface.DEFAULT_BOLD
-        setPadding(dp(6), dp(6), dp(6), dp(6))
+        setPadding(dp(4), dp(6), dp(4), dp(6))
         layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-            setMargins(dp(3), 0, dp(3), 0)
+            setMargins(dp(2), 0, dp(2), 0)
         }
         setOnClickListener { onClick() }
     }

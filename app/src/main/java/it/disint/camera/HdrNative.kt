@@ -31,5 +31,8 @@ object HdrNative {
         outBitmap: Bitmap
     ): Boolean
 
+    external fun getFrameMeanLums(sessionPtr: Long): IntArray
+    external fun exportFrameToBitmap(sessionPtr: Long, frameIndex: Int, outBitmap: Bitmap): Boolean
+
     external fun releaseSession(sessionPtr: Long)
 }

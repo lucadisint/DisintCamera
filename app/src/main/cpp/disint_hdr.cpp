@@ -297,14 +297,14 @@ FloatImg upsampleTo(const FloatImg &src, int targetW, int targetH) {
     return dst;
 }
 
-// ---------------- MERTENS EXPOSURE FUSION (6-LEVEL LAPLACIAN PYRAMID) ----------------
+// ---------------- MERTENS EXPOSURE FUSION (6-LEVEL LAPLACIAN PYRAMID + SHARP DETAIL ANCHOR) ----------------
 
-FloatImg runMertensFusion(const std::vector<Frame> &frames, int w, int h) {
+FloatImg runMertensFusion(const std::vector<Frame> &frames, int w, int h, int refIdx) {
     int n = static_cast<int>(frames.size());
     constexpr int LEVELS = 6;
     size_t nPix = static_cast<size_t>(w) * h;
 
-    // 1. Calcola pesi Mertens (Contrasto * Saturazione * Buona Esposizione)
+    // 1. Calcola pesi Mertens (Contrasto * Saturazione * Buona Esposizione luminosa)
     std::vector<FloatImg> weights(n);
     std::vector<float> weightSum(nPix, 0.0f);
 
@@ -315,7 +315,8 @@ FloatImg runMertensFusion(const std::vector<Frame> &frames, int w, int h) {
 
         parallelFor(h, [&](int ys, int ye) {
             constexpr float inv255 = 1.0f / 255.0f;
-            constexpr float invTwoSigma2 = 1.0f / (2.0f * 0.22f * 0.22f);
+            // Centro 0.54 e sigma 0.28: mantiene la scena luminosa e viva, senza scurire i mezzitoni
+            constexpr float invTwoSigma2 = 1.0f / (2.0f * 0.28f * 0.28f);
             for (int y = ys; y < ye; ++y) {
                 int ym = std::max(0, y - 1), yp = std::min(h - 1, y + 1);
                 for (int x = 0; x < w; ++x) {
@@ -325,7 +326,6 @@ FloatImg runMertensFusion(const std::vector<Frame> &frames, int w, int h) {
                     float g = rgb[idx * 3 + 1] * inv255;
                     float b = rgb[idx * 3 + 2] * inv255;
 
-                    // Luminanza e Laplaciano rapido (Contrasto)
                     auto lumAt = [&](int xx, int yy) -> float {
                         size_t i3 = (static_cast<size_t>(yy) * w + xx) * 3;
                         return (0.299f * rgb[i3] + 0.587f * rgb[i3 + 1] + 0.114f * rgb[i3 + 2]) * inv255;
@@ -335,16 +335,14 @@ FloatImg runMertensFusion(const std::vector<Frame> &frames, int w, int h) {
                         4.0f * lc - lumAt(xm, y) - lumAt(xp, y) - lumAt(x, ym) - lumAt(x, yp)
                     );
 
-                    // Saturazione (std dev R,G,B)
                     float mean = (r + g + b) * (1.0f / 3.0f);
                     float dr = r - mean, dg = g - mean, db = b - mean;
                     float sat = std::sqrt((dr * dr + dg * dg + db * db) * (1.0f / 3.0f));
 
-                    // Buona esposizione centrata leggermente a 0.48 per proteggere cieli alba/tramonto
-                    float er = r - 0.48f, eg = g - 0.48f, eb = b - 0.48f;
+                    float er = r - 0.54f, eg = g - 0.54f, eb = b - 0.54f;
                     float wellExp = std::exp(-(er * er + eg * eg + eb * eb) * invTwoSigma2);
 
-                    float wVal = (contrast + 0.03f) * (sat + 0.08f) * wellExp + 1e-5f;
+                    float wVal = (contrast + 0.04f) * (sat + 0.10f) * wellExp + 1e-5f;
                     wOut[idx] = wVal;
                 }
             }
@@ -366,7 +364,37 @@ FloatImg runMertensFusion(const std::vector<Frame> &frames, int w, int h) {
         });
     }
 
-    // 2. Accumula Piramide Laplaciana fusa livello per livello (risparmia moltissima RAM!)
+    // Pesi di micro-dettaglio per livello l=0: ancora la nitidezza 1px sul frame 0 EV
+    // dove non è bruciato/nero, eliminando il micro-mosso multi-frame!
+    std::vector<FloatImg> detailWeights(n);
+    for (int k = 0; k < n; ++k) detailWeights[k] = FloatImg(w, h, 1);
+    const uint8_t *refLumData = frames[refIdx].lum.data();
+    parallelFor(h, [&](int ys, int ye) {
+        constexpr float inv255 = 1.0f / 255.0f;
+        for (int y = ys; y < ye; ++y) {
+            size_t row = static_cast<size_t>(y) * w;
+            for (int x = 0; x < w; ++x) {
+                size_t i = row + x;
+                float rLum = refLumData[i] * inv255;
+                // Quanto è sano il pixel nel frame centrale 0 EV (1.0 tra 0.12 e 0.88, scende a 0 agli estremi)
+                float healthyLow  = clampf((rLum - 0.05f) / 0.10f, 0.0f, 1.0f);
+                float healthyHigh = clampf((0.95f - rLum) / 0.10f, 0.0f, 1.0f);
+                float refAnchor = 0.82f * healthyLow * healthyHigh;
+                float sumD = 0.0f;
+                for (int k = 0; k < n; ++k) {
+                    float wk = weights[k].data[i];
+                    float wd = (k == refIdx) ? (refAnchor + (1.0f - refAnchor) * wk)
+                                             : ((1.0f - refAnchor) * wk);
+                    detailWeights[k].data[i] = wd;
+                    sumD += wd;
+                }
+                float invSum = 1.0f / (sumD + 1e-7f);
+                for (int k = 0; k < n; ++k) detailWeights[k].data[i] *= invSum;
+            }
+        }
+    });
+
+    // 2. Accumula Piramide Laplaciana fusa livello per livello
     std::vector<FloatImg> fusedPyr(LEVELS);
     {
         int lw = w, lh = h;
@@ -403,13 +431,14 @@ FloatImg runMertensFusion(const std::vector<Frame> &frames, int w, int h) {
                 lap = std::move(imgCur);
             }
 
-            // Accumula fusedPyr[l] += wCur * lap
+            // Al livello 0 usa i pesi ancorati al frame nitido di riferimento; ai livelli 1..5 usa Mertens puro
+            const float *wtData = (l == 0) ? detailWeights[k].data.data() : wCur.data.data();
             int lw = lap.w, lh = lap.h;
             parallelFor(lh, [&](int ys, int ye) {
                 for (int y = ys; y < ye; ++y) {
                     size_t rowW = static_cast<size_t>(y) * lw;
                     for (int x = 0; x < lw; ++x) {
-                        float wt = wCur.data[rowW + x];
+                        float wt = wtData[rowW + x];
                         size_t i3 = (rowW + x) * 3;
                         fusedPyr[l].data[i3]     += wt * lap.data[i3];
                         fusedPyr[l].data[i3 + 1] += wt * lap.data[i3 + 1];
@@ -434,6 +463,40 @@ FloatImg runMertensFusion(const std::vector<Frame> &frames, int w, int h) {
         }
         result = std::move(up);
     }
+
+    // 4. Preservazione luminosità rispetto allo scatto 0 EV: l'HDR non deve MAI scurire la foto!
+    double refSum = 0.0, fusedSum = 0.0;
+    size_t step = 8;
+    size_t cnt = 0;
+    for (size_t i = 0; i < nPix; i += step) {
+        refSum += refLumData[i] * (1.0 / 255.0);
+        size_t i3 = i * 3;
+        float r = clampf(result.data[i3], 0.0f, 1.0f);
+        float g = clampf(result.data[i3 + 1], 0.0f, 1.0f);
+        float b = clampf(result.data[i3 + 2], 0.0f, 1.0f);
+        fusedSum += 0.299 * r + 0.587 * g + 0.114 * b;
+        cnt++;
+    }
+    float refMean = static_cast<float>(refSum / std::max<size_t>(1, cnt));
+    float fusedMean = static_cast<float>(fusedSum / std::max<size_t>(1, cnt));
+    float targetMean = std::max(refMean * 1.04f, fusedMean);
+    if (fusedMean > 0.04f && fusedMean < 0.92f && targetMean > fusedMean + 0.01f) {
+        float gamma = clampf(std::log(clampf(targetMean, 0.05f, 0.90f)) / std::log(fusedMean), 0.78f, 1.0f);
+        if (gamma < 0.995f) {
+            LOGI("HDR brightness match: ref=%.3f fused=%.3f -> gamma=%.3f", refMean, fusedMean, gamma);
+            parallelFor(h, [&](int ys, int ye) {
+                for (int y = ys; y < ye; ++y) {
+                    size_t start = static_cast<size_t>(y) * w * 3;
+                    size_t end = start + static_cast<size_t>(w) * 3;
+                    for (size_t i = start; i < end; ++i) {
+                        float v = clampf(result.data[i], 0.0f, 1.0f);
+                        result.data[i] = std::pow(v, gamma);
+                    }
+                }
+            });
+        }
+    }
+
     return result;
 }
 
@@ -514,16 +577,18 @@ void applyFinishingAndWriteBitmap(const FloatImg &src, float detailStrength, flo
                 float b = clampf(src.data[i3 + 2], 0.0f, 1.0f);
 
                 if (doSharpen) {
-                    float dr = r - blurred.data[i3];
-                    float dg = g - blurred.data[i3 + 1];
-                    float db = b - blurred.data[i3 + 2];
-                    // Soglia anti-rumore: evita di esaltare grana sul cielo notturno
-                    float mag = std::fabs(dr) + std::fabs(dg) + std::fabs(db);
-                    float mask = clampf((mag - 0.025f) * 14.0f, 0.0f, 1.0f);
-                    float gain = detailStrength * mask;
-                    r += dr * gain;
-                    g += dg * gain;
-                    b += db * gain;
+                    // Unsharp Mask SOLO sulla luminanza Y: massima nitidezza senza aloni colorati!
+                    float yOrig = 0.299f * r + 0.587f * g + 0.114f * b;
+                    float yBlur = 0.299f * blurred.data[i3] +
+                                  0.587f * blurred.data[i3 + 1] +
+                                  0.114f * blurred.data[i3 + 2];
+                    float dy = yOrig - yBlur;
+                    float mag = std::fabs(dy);
+                    float mask = clampf((mag - 0.008f) * 30.0f, 0.0f, 1.0f);
+                    float delta = dy * detailStrength * mask;
+                    r += delta;
+                    g += delta;
+                    b += delta;
                 }
 
                 // Calore tramonto / bilanciamento
@@ -657,11 +722,61 @@ Java_it_disint_camera_HdrNative_processToBitmap(
         // Night Stacking (anti-rumore + anti-ghosting)
         fused = runNightStack(s->frames, w, h, refIdx);
     } else {
-        // HDR Mertens Exposure Fusion (Piramide Laplaciana 6 livelli)
-        fused = runMertensFusion(s->frames, w, h);
+        // HDR Mertens Exposure Fusion (Piramide Laplaciana 6 livelli + ancoraggio micro-dettaglio)
+        fused = runMertensFusion(s->frames, w, h, refIdx);
     }
 
     applyFinishingAndWriteBitmap(fused, detailStrength, warmth, static_cast<uint32_t *>(pixels), w, h);
+    AndroidBitmap_unlockPixels(env, outBitmap);
+    return JNI_TRUE;
+}
+
+JNIEXPORT jintArray JNICALL
+Java_it_disint_camera_HdrNative_getFrameMeanLums(JNIEnv *env, jobject thiz, jlong ptr) {
+    (void) thiz;
+    auto *s = reinterpret_cast<HdrSession *>(ptr);
+    if (!s || s->frames.empty()) return env->NewIntArray(0);
+    jsize n = static_cast<jsize>(s->frames.size());
+    std::vector<jint> means(n, 0);
+    for (jsize k = 0; k < n; ++k) {
+        const auto &lum = s->frames[k].lum;
+        uint64_t sum = 0;
+        size_t cnt = 0;
+        for (size_t i = 0; i < lum.size(); i += 16) {
+            sum += lum[i];
+            cnt++;
+        }
+        means[k] = static_cast<jint>(sum / std::max<size_t>(1, cnt));
+    }
+    jintArray out = env->NewIntArray(n);
+    env->SetIntArrayRegion(out, 0, n, means.data());
+    return out;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_it_disint_camera_HdrNative_exportFrameToBitmap(
+        JNIEnv *env, jobject thiz, jlong ptr, jint frameIndex, jobject outBitmap) {
+    (void) thiz;
+    auto *s = reinterpret_cast<HdrSession *>(ptr);
+    if (!s || frameIndex < 0 || frameIndex >= static_cast<jint>(s->frames.size())) return JNI_FALSE;
+
+    AndroidBitmapInfo info;
+    if (AndroidBitmap_getInfo(env, outBitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS) return JNI_FALSE;
+    if (static_cast<int>(info.width) != s->w || static_cast<int>(info.height) != s->h) return JNI_FALSE;
+
+    void *pixels = nullptr;
+    if (AndroidBitmap_lockPixels(env, outBitmap, &pixels) != ANDROID_BITMAP_RESULT_SUCCESS) return JNI_FALSE;
+
+    auto *dst = static_cast<uint32_t *>(pixels);
+    const uint8_t *rgb = s->frames[frameIndex].rgb.data();
+    size_t nPix = static_cast<size_t>(s->w) * s->h;
+    for (size_t i = 0; i < nPix; ++i) {
+        uint8_t R = rgb[i * 3];
+        uint8_t G = rgb[i * 3 + 1];
+        uint8_t B = rgb[i * 3 + 2];
+        dst[i] = (0xFFu << 24) | (static_cast<uint32_t>(B) << 16) |
+                 (static_cast<uint32_t>(G) << 8) | static_cast<uint32_t>(R);
+    }
     AndroidBitmap_unlockPixels(env, outBitmap);
     return JNI_TRUE;
 }

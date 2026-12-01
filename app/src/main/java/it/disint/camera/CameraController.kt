@@ -32,8 +32,8 @@ import kotlin.math.pow
 import kotlin.math.roundToInt
 
 enum class CaptureMode(val label: String, val desc: String) {
-    HDR3("HDR 3", "Alba / Tramonto (-2 / 0 / +2 EV)"),
-    HDR5("HDR 5", "Controluce Estremo (5 scatti AEB)"),
+    HDR3("HDR 3", "Alba / Tramonto (-1.7 / 0 / +1.7 EV)"),
+    HDR5("HDR 5", "Controluce Estremo (-2.4 .. +2.4 EV)"),
     NIGHT("NOTTE", "Città di Notte (Stacking 5× anti-rumore)"),
     PRO("PRO", "Singolo Max-JPG 100% (dettaglio puro)")
 }
@@ -68,6 +68,7 @@ class CameraController(
     // Range hardware reali del dispositivo (es. S23 Ultra)
     private var expTimeRange: Range<Long> = Range(100_000L, 1_000_000_000L)
     private var isoRange: Range<Int> = Range(50, 3200)
+    private var postRawBoostRange: Range<Int> = Range(100, 100)
     private var evRange: Range<Int> = Range(-20, 20)
     private var evStep: Float = 0.1f
     private var zoomRange: Range<Float> = Range(0.6f, 10.0f)
@@ -81,6 +82,7 @@ class CameraController(
     @Volatile var aeLocked: Boolean = false
     @Volatile private var lastExposureNs: Long = 10_000_000L // 1/100s fallback
     @Volatile private var lastIso: Int = 100
+    @Volatile private var lastPostRawBoost: Int = 100
     @Volatile private var isCapturing: Boolean = false
 
     // Coda sincrona per cattura frame YUV durante lo scatto
@@ -123,6 +125,7 @@ class CameraController(
 
         chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)?.let { expTimeRange = it }
         chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)?.let { isoRange = it }
+        chars.get(CameraCharacteristics.CONTROL_POST_RAW_SENSITIVITY_BOOST_RANGE)?.let { postRawBoostRange = it }
         chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)?.let { evRange = it }
         chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.let { evStep = it.toFloat() }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -246,6 +249,7 @@ class CameraController(
             if (isCapturing) return
             result.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { if (it > 0) lastExposureNs = it }
             result.get(CaptureResult.SENSOR_SENSITIVITY)?.let { if (it > 0) lastIso = it }
+            result.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST)?.let { if (it > 0) lastPostRawBoost = it }
 
             val now = System.currentTimeMillis()
             if (now - lastUiUpdate > 350L) {
@@ -326,16 +330,27 @@ class CameraController(
     }
 
     /**
-     * Calcola (exposureTimeNs, iso) per un dato delta EV rispetto alla scena base,
-     * privilegiando tempi sicuri con OIS prima di alzare l'ISO (massima pulizia dettagli!).
+     * Calcola (exposureTimeNs, iso, postRawBoost) per un dato delta EV rispetto alla scena base,
+     * preservando il CONTROL_POST_RAW_SENSITIVITY_BOOST di Samsung S23 Ultra (che altrimenti in AE_OFF
+     * crollerebbe a 100 scurendo le foto HDR di 1-2 stop!).
      */
-    private fun computeManualExposure(baseExpNs: Long, baseIsoVal: Int, deltaEv: Double, longCapMs: Long): Pair<Long, Int> {
+    private fun computeManualExposure(
+        baseExpNs: Long,
+        baseIsoVal: Int,
+        basePostBoost: Int,
+        deltaEv: Double,
+        longCapMs: Long
+    ): Triple<Long, Int, Int> {
         val factor = 2.0.pow(deltaEv)
-        val totalExposure = baseExpNs.toDouble() * baseIsoVal.toDouble() * factor
+        val clampedBoost = basePostBoost.coerceIn(postRawBoostRange.lower, postRawBoostRange.upper)
+        // Se il preview usava un boost superiore al range manuale, compensa il rapporto nell'esposizione
+        val boostCompensation = if (clampedBoost > 0) basePostBoost.toDouble() / clampedBoost.toDouble() else 1.0
+        val totalExposure = baseExpNs.toDouble() * baseIsoVal.toDouble() * boostCompensation * factor
         val maxExpNs = (longCapMs * 1_000_000L).coerceAtMost(expTimeRange.upper)
         val minExpNs = expTimeRange.lower
 
         var iso = baseIsoVal
+        var boost = clampedBoost
         var expNs = (totalExposure / iso).toLong()
 
         if (expNs < minExpNs) {
@@ -343,9 +358,14 @@ class CameraController(
             iso = (totalExposure / expNs).roundToInt().coerceIn(isoRange.lower, isoRange.upper)
         } else if (expNs > maxExpNs) {
             expNs = maxExpNs
-            iso = (totalExposure / expNs).roundToInt().coerceIn(isoRange.lower, isoRange.upper)
+            val neededIso = totalExposure / expNs
+            iso = neededIso.roundToInt().coerceIn(isoRange.lower, isoRange.upper)
+            if (neededIso > isoRange.upper && postRawBoostRange.upper > boost) {
+                val extra = neededIso / isoRange.upper.toDouble()
+                boost = (boost * extra).roundToInt().coerceIn(postRawBoostRange.lower, postRawBoostRange.upper)
+            }
         }
-        return expNs.coerceIn(minExpNs, maxExpNs) to iso.coerceIn(isoRange.lower, isoRange.upper)
+        return Triple(expNs.coerceIn(minExpNs, maxExpNs), iso.coerceIn(isoRange.lower, isoRange.upper), boost)
     }
 
     suspend fun captureProPhoto(
@@ -354,6 +374,7 @@ class CameraController(
         warmth: Float,
         timerSeconds: Int,
         deviceOrientationDeg: Int,
+        saveBrackets: Boolean = false,
         onStep: (String) -> Unit
     ): SavedPhotoResult? = withContext(Dispatchers.IO) {
         val device = cameraDevice ?: return@withContext null
@@ -367,11 +388,11 @@ class CameraController(
         activeSessionPtr = sessionPtr
 
         try {
-            // Sequenze ottimizzate per S23 Ultra + One UI 9 (ordinate dal più scuro al più luminoso!)
+            // Sequenze simmetriche reali centrate sullo 0 EV esatto del mirino (ordinate da scuro a chiaro)
             val evOffsets: List<Double> = when (mode) {
-                CaptureMode.HDR3 -> listOf(-2.0, -0.3, +1.6)       // Protezione cielo alba/tramonto anti-exposure-boost One UI 9
-                CaptureMode.HDR5 -> listOf(-2.6, -1.3, -0.2, +1.0, +2.2)
-                CaptureMode.NIGHT -> listOf(-0.2, -0.2, -0.2, -0.2, -0.2) // 5 scatti omogenei per stacking anti-rumore
+                CaptureMode.HDR3 -> listOf(-1.7, 0.0, +1.7)
+                CaptureMode.HDR5 -> listOf(-2.4, -1.2, 0.0, +1.2, +2.4)
+                CaptureMode.NIGHT -> listOf(0.0, 0.0, 0.0, 0.0, 0.0)
                 CaptureMode.PRO -> listOf(0.0)
             }
 
@@ -381,21 +402,29 @@ class CameraController(
 
             // Se l'utente usa autoscatto 2s/5s (telefono appoggiato), consentiamo tempi più lunghi e ISO più bassi!
             val longCapMs = when {
-                mode == CaptureMode.NIGHT && timerSeconds > 0 -> 400L
-                mode == CaptureMode.NIGHT -> 160L
-                timerSeconds > 0 -> 300L
-                else -> 110L
+                mode == CaptureMode.NIGHT && timerSeconds > 0 -> 450L
+                mode == CaptureMode.NIGHT -> 180L
+                timerSeconds > 0 -> 320L
+                else -> 140L
             }
 
-            // Calcola esposizione base considerando lo slider EV utente
-            val userBiasFactor = 2.0.pow(evBias.toDouble())
-            val effectiveBaseExp = (lastExposureNs * userBiasFactor).toLong().coerceIn(expTimeRange.lower, expTimeRange.upper)
+            // Il preview ha GIA' applicato evBias tramite AE_EXPOSURE_COMPENSATION: NON va ri-moltiplicato!
+            val baseExpSnap = lastExposureNs.coerceIn(expTimeRange.lower, expTimeRange.upper)
             val baseIsoSnap = lastIso.coerceIn(isoRange.lower, isoRange.upper)
+            val baseBoostSnap = lastPostRawBoost.coerceAtLeast(100)
 
-            // Cattura sequenziale controllata frame-by-frame: evita lo stall del HAL Samsung S23 Ultra
-            // tra esposizioni molto diverse e garantisce di non perdere MAI la foto!
+            // Ferma il repeating preview prima del bracketing manuale: evita che lo ZSL/AE di Samsung
+            // sovrascriva o ritardi i cambi di esposizione tra uno scatto e l'altro!
+            if (mode != CaptureMode.PRO) {
+                try { session.stopRepeating() } catch (_: Exception) {}
+            }
+
+            val actualShutters = mutableListOf<String>()
+
+            // Cattura sequenziale controllata frame-by-frame con verifica hardware reale
             for ((idx, dEv) in evOffsets.withIndex()) {
-                onStep("Scatto ${idx + 1}/$expectedFrames (${mode.label})…")
+                val evTag = String.format(Locale.US, "%+.1f EV", dEv)
+                onStep("Scatto ${idx + 1}/$expectedFrames ($evTag)…")
                 val req = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
                     addTarget(ir.surface)
                     set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
@@ -403,6 +432,9 @@ class CameraController(
                     set(CaptureRequest.CONTROL_AWB_LOCK, true)
                     set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
 
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        set(CaptureRequest.CONTROL_ENABLE_ZSL, false)
+                    }
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                         set(CaptureRequest.CONTROL_ZOOM_RATIO, currentZoom.coerceIn(zoomRange.lower, zoomRange.upper))
                     }
@@ -410,23 +442,31 @@ class CameraController(
                         set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
                     }
 
-                    // Accorgimenti anti-"acquerello/plastica" Samsung S23 Ultra
+                    // Qualità ottica ISP HP2 alta per massima incisione dettagli (niente ammorbidimento YUV!)
                     set(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE, CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY)
                     set(CaptureRequest.HOT_PIXEL_MODE, CaptureRequest.HOT_PIXEL_MODE_HIGH_QUALITY)
                     set(CaptureRequest.SHADING_MODE, CaptureRequest.SHADING_MODE_HIGH_QUALITY)
                     set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_HIGH_QUALITY)
-                    set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
+                    set(
+                        CaptureRequest.EDGE_MODE,
+                        if (mode == CaptureMode.NIGHT) CaptureRequest.EDGE_MODE_FAST
+                        else CaptureRequest.EDGE_MODE_HIGH_QUALITY
+                    )
                     set(
                         CaptureRequest.NOISE_REDUCTION_MODE,
-                        if (mode == CaptureMode.PRO) CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
-                        else CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL
+                        if (mode == CaptureMode.NIGHT) CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL
+                        else CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
                     )
 
                     if (supportsManualSensor && mode != CaptureMode.PRO) {
+                        set(CaptureRequest.CONTROL_CAPTURE_INTENT, CaptureRequest.CONTROL_CAPTURE_INTENT_MANUAL)
                         set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
-                        val (expNs, iso) = computeManualExposure(effectiveBaseExp, baseIsoSnap, dEv, longCapMs)
+                        val (expNs, iso, boost) = computeManualExposure(baseExpSnap, baseIsoSnap, baseBoostSnap, dEv, longCapMs)
                         set(CaptureRequest.SENSOR_EXPOSURE_TIME, expNs)
                         set(CaptureRequest.SENSOR_SENSITIVITY, iso)
+                        if (postRawBoostRange.upper > postRawBoostRange.lower || boost != 100) {
+                            set(CaptureRequest.CONTROL_POST_RAW_SENSITIVITY_BOOST, boost)
+                        }
                     } else {
                         set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
                         val steps = ((evBias + dEv.toFloat()) / evStep).roundToInt().coerceIn(evRange.lower, evRange.upper)
@@ -436,9 +476,17 @@ class CameraController(
 
                 val frameLatch = CountDownLatch(1)
                 captureLatch = frameLatch
-                session.capture(req, null, bgHandler)
-                // Attende max 2.8s per singolo frame; se uno salta non blocca lo scatto e continua!
+                var capturedExpNs = 0L
+                val cb = object : CameraCaptureSession.CaptureCallback() {
+                    override fun onCaptureCompleted(s: CameraCaptureSession, r: CaptureRequest, res: TotalCaptureResult) {
+                        capturedExpNs = res.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
+                    }
+                }
+                session.capture(req, cb, bgHandler)
                 frameLatch.await(2800, TimeUnit.MILLISECONDS)
+                if (capturedExpNs > 0L) {
+                    actualShutters.add(formatShutter(capturedExpNs))
+                }
             }
 
             // Rete di sicurezza assoluta: se per assurdo 0 frame arrivati col manuale, scatta 1 frame AE auto
@@ -463,6 +511,29 @@ class CameraController(
                 throw IllegalStateException("Sensore occupato, riprova lo scatto")
             }
 
+            // Legge la luminanza media reale (0..255) di ogni frame catturato (prova matematica del bracketing!)
+            val meanLums = HdrNative.getFrameMeanLums(sessionPtr)
+            val rotation = (sensorOrientation + deviceOrientationDeg) % 360
+
+            // Se l'utente ha attivato "AEB+" salva anche i singoli scatti prima della fusione
+            if (saveBrackets && receivedFrames > 1 && (mode == CaptureMode.HDR3 || mode == CaptureMode.HDR5)) {
+                val tsBatch = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+                val rawSingle = Bitmap.createBitmap(captureSize.width, captureSize.height, Bitmap.Config.ARGB_8888)
+                try {
+                    for (k in 0 until receivedFrames) {
+                        onStep("Salvo scatto AEB ${k + 1}/$receivedFrames…")
+                        if (HdrNative.exportFrameToBitmap(sessionPtr, k, rawSingle)) {
+                            val rotated = rotateBitmap(rawSingle, rotation, recycleSrc = false)
+                            val evStr = if (k < evOffsets.size) String.format(Locale.US, "%+.1fEV", evOffsets[k]) else "F${k + 1}"
+                            saveJpegMaxQuality(rotated, mode, baseExpSnap, baseIsoSnap, customName = "DISINT_${mode.name}_${tsBatch}_B${k + 1}_${evStr}.jpg")
+                            if (rotated !== rawSingle) rotated.recycle()
+                        }
+                    }
+                } finally {
+                    rawSingle.recycle()
+                }
+            }
+
             onStep(
                 when {
                     receivedFrames == 1 -> "Sviluppo Max-Detail JPG 100%…"
@@ -485,26 +556,23 @@ class CameraController(
                 throw IllegalStateException("Errore elaborazione HDR nativa")
             }
 
-            // Ruota nell'orientamento esatto dello scatto
-            val rotation = (sensorOrientation + deviceOrientationDeg) % 360
-            val finalBmp = if (rotation != 0) {
-                val m = Matrix().apply { postRotate(rotation.toFloat()) }
-                val rotated = Bitmap.createBitmap(rawBmp, 0, 0, rawBmp.width, rawBmp.height, m, true)
-                rawBmp.recycle()
-                rotated
-            } else {
-                rawBmp
-            }
+            val finalBmp = rotateBitmap(rawBmp, rotation, recycleSrc = true)
 
             onStep("Salvataggio JPG Qualità 100% in Galleria…")
-            val savedUri = saveJpegMaxQuality(finalBmp, mode, effectiveBaseExp, baseIsoSnap)
+            val savedUri = saveJpegMaxQuality(finalBmp, mode, baseExpSnap, baseIsoSnap)
 
             // Miniatura leggera per l'anteprima nell'angolo
             val thumb = Bitmap.createScaledBitmap(finalBmp, 160, (160f * finalBmp.height / finalBmp.width).toInt().coerceAtLeast(120), true)
             finalBmp.recycle()
 
             val elapsed = (System.currentTimeMillis() - t0) / 1000.0
-            val summary = String.format(Locale.ITALY, "✓ %s salvata JPG 100%% (%.1fs)", mode.label, elapsed)
+            val bracketInfo = if (receivedFrames > 1 && meanLums.size > 1) {
+                val lumStr = meanLums.joinToString("·")
+                val shStr = if (actualShutters.size == receivedFrames) " | ${actualShutters.first()}..${actualShutters.last()}" else ""
+                " [Luce:$lumStr$shStr]"
+            } else ""
+            val aebTag = if (saveBrackets && receivedFrames > 1) " +AEB" else ""
+            val summary = String.format(Locale.ITALY, "✓ %s%s%s (%.1fs)", mode.label, aebTag, bracketInfo, elapsed)
             SavedPhotoResult(savedUri, thumb, summary)
         } finally {
             activeSessionPtr = 0L
@@ -516,9 +584,23 @@ class CameraController(
         }
     }
 
-    private fun saveJpegMaxQuality(bmp: Bitmap, mode: CaptureMode, expNs: Long, iso: Int): Uri {
+    private fun rotateBitmap(src: Bitmap, rotation: Int, recycleSrc: Boolean): Bitmap {
+        if (rotation == 0) return src
+        val m = Matrix().apply { postRotate(rotation.toFloat()) }
+        val rotated = Bitmap.createBitmap(src, 0, 0, src.width, src.height, m, true)
+        if (recycleSrc) src.recycle()
+        return rotated
+    }
+
+    private fun saveJpegMaxQuality(
+        bmp: Bitmap,
+        mode: CaptureMode,
+        expNs: Long,
+        iso: Int,
+        customName: String? = null
+    ): Uri {
         val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-        val name = "DISINT_${mode.name}_${ts}.jpg"
+        val name = customName ?: "DISINT_${mode.name}_${ts}.jpg"
 
         val values = ContentValues().apply {
             put(MediaStore.Images.Media.DISPLAY_NAME, name)
