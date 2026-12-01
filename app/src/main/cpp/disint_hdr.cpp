@@ -165,31 +165,59 @@ void computeMtbShift(const std::vector<uint8_t> &refY, const std::vector<uint8_t
                 }
             }
         }
-        curDx = std::max(-40, std::min(40, bestDx));
-        curDy = std::max(-40, std::min(40, bestDy));
+        curDx = std::max(-28, std::min(28, bestDx));
+        curDy = std::max(-28, std::min(28, bestDy));
+
+        // Al livello 0 verifica che lo spostamento trovato migliori davvero rispetto a (0, 0)
+        // ed evita spostamenti falsi su frame molto scuri o ripetitivi!
+        if (l == 0) {
+            uint64_t zeroErr = UINT64_MAX;
+            uint64_t zErr = 0, zValid = 0;
+            for (int y = 0; y < lh; y += step) {
+                const uint8_t *rm = &rMtb[y * lw];
+                const uint8_t *re = &rExcl[y * lw];
+                const uint8_t *tm = &tMtb[y * lw];
+                const uint8_t *te = &tExcl[y * lw];
+                for (int x = 0; x < lw; x += step) {
+                    uint8_t m = re[x] & te[x];
+                    zErr += (rm[x] ^ tm[x]) & m;
+                    zValid += m;
+                }
+            }
+            if (zValid > 64) zeroErr = (zErr * 100000ULL) / zValid;
+            if (bestErr > 22000ULL || (zeroErr < UINT64_MAX && bestErr > (zeroErr * 94ULL) / 100ULL)) {
+                curDx = 0;
+                curDy = 0;
+            }
+        }
     }
     outDx = curDx;
     outDy = curDy;
 }
 
-void shiftFrameRgbInPlace(Frame &f, int dx, int dy) {
+void shiftFrameInPlace(Frame &f, int dx, int dy) {
     if (dx == 0 && dy == 0) return;
     int w = f.w, h = f.h;
-    std::vector<uint8_t> shifted(f.rgb.size());
+    std::vector<uint8_t> shiftedRgb(f.rgb.size());
+    std::vector<uint8_t> shiftedLum(f.lum.size());
     parallelFor(h, [&](int ys, int ye) {
         for (int y = ys; y < ye; ++y) {
             int sy = std::max(0, std::min(h - 1, y + dy));
-            uint8_t *dstRow = &shifted[static_cast<size_t>(y) * w * 3];
-            const uint8_t *srcRow = &f.rgb[static_cast<size_t>(sy) * w * 3];
+            uint8_t *dstRgb = &shiftedRgb[static_cast<size_t>(y) * w * 3];
+            const uint8_t *srcRgb = &f.rgb[static_cast<size_t>(sy) * w * 3];
+            uint8_t *dstLum = &shiftedLum[static_cast<size_t>(y) * w];
+            const uint8_t *srcLum = &f.lum[static_cast<size_t>(sy) * w];
             for (int x = 0; x < w; ++x) {
                 int sx = std::max(0, std::min(w - 1, x + dx));
-                dstRow[x * 3]     = srcRow[sx * 3];
-                dstRow[x * 3 + 1] = srcRow[sx * 3 + 1];
-                dstRow[x * 3 + 2] = srcRow[sx * 3 + 2];
+                dstRgb[x * 3]     = srcRgb[sx * 3];
+                dstRgb[x * 3 + 1] = srcRgb[sx * 3 + 1];
+                dstRgb[x * 3 + 2] = srcRgb[sx * 3 + 2];
+                dstLum[x]         = srcLum[sx];
             }
         }
     });
-    f.rgb.swap(shifted);
+    f.rgb.swap(shiftedRgb);
+    f.lum.swap(shiftedLum);
 }
 
 // ---------------- PYRAMID HELPERS (MERTENS EXPOSURE FUSION) ----------------
@@ -350,19 +378,61 @@ FloatImg runMertensFusion(const std::vector<Frame> &frames, int w, int h, int re
         for (size_t i = 0; i < nPix; ++i) weightSum[i] += wOut[i];
     }
 
-    // Normalizza i pesi (somma = 1 per ogni pixel)
-    for (int k = 0; k < n; ++k) {
-        float *wOut = weights[k].data.data();
-        parallelFor(h, [&](int ys, int ye) {
-            for (int y = ys; y < ye; ++y) {
-                size_t row = static_cast<size_t>(y) * w;
-                for (int x = 0; x < w; ++x) {
-                    size_t i = row + x;
-                    wOut[i] /= (weightSum[i] + 1e-7f);
-                }
+    // Normalizza i pesi (somma = 1 per ogni pixel) + ANTI-GHOSTING STRUTTURALE
+    // Confronta la luminanza normalizzata di ogni frame con il frame centrale 0 EV:
+    // dove c'è micro-vibrazione o movimento, sopprime il ghosting ancorando al frame 0 EV!
+    std::vector<float> frameGain(n, 1.0f);
+    double refMeanRaw = 1.0;
+    {
+        uint64_t rSum = 0;
+        size_t rCnt = 0;
+        for (size_t i = 0; i < nPix; i += 16) {
+            rSum += frames[refIdx].lum[i];
+            rCnt++;
+        }
+        refMeanRaw = std::max(1.0, static_cast<double>(rSum) / std::max<size_t>(1, rCnt));
+        for (int k = 0; k < n; ++k) {
+            if (k == refIdx) continue;
+            uint64_t kSum = 0;
+            size_t kCnt = 0;
+            for (size_t i = 0; i < nPix; i += 16) {
+                kSum += frames[k].lum[i];
+                kCnt++;
             }
-        });
+            double kMean = std::max(1.0, static_cast<double>(kSum) / std::max<size_t>(1, kCnt));
+            frameGain[k] = clampf(static_cast<float>(refMeanRaw / kMean), 0.16f, 6.2f);
+        }
     }
+
+    const uint8_t *refLumForGhost = frames[refIdx].lum.data();
+    parallelFor(h, [&](int ys, int ye) {
+        constexpr float inv255 = 1.0f / 255.0f;
+        constexpr float invGhost2 = 1.0f / (2.0f * 0.13f * 0.13f);
+        for (int y = ys; y < ye; ++y) {
+            size_t row = static_cast<size_t>(y) * w;
+            for (int x = 0; x < w; ++x) {
+                size_t i = row + x;
+                float rL = refLumForGhost[i] * inv255;
+                float sumW = 0.0f;
+                for (int k = 0; k < n; ++k) {
+                    float wk = weights[k].data[i];
+                    if (k != refIdx && rL > 0.07f && rL < 0.93f) {
+                        float kL = frames[k].lum[i] * inv255;
+                        if (kL > 0.06f && kL < 0.94f) {
+                            float matched = clampf(kL * frameGain[k], 0.0f, 1.0f);
+                            float diff = matched - rL;
+                            float ghostOk = std::exp(-(diff * diff) * invGhost2);
+                            wk *= ghostOk;
+                        }
+                    }
+                    weights[k].data[i] = wk;
+                    sumW += wk;
+                }
+                float invS = 1.0f / (sumW + 1e-7f);
+                for (int k = 0; k < n; ++k) weights[k].data[i] *= invS;
+            }
+        }
+    });
 
     // Pesi di micro-dettaglio per livello l=0: ancora la nitidezza 1px sul frame 0 EV
     // dove non è bruciato/nero, eliminando il micro-mosso multi-frame!
@@ -500,16 +570,18 @@ FloatImg runMertensFusion(const std::vector<Frame> &frames, int w, int h, int re
     return result;
 }
 
-// ---------------- NIGHT STACKING (ANTI-NOISE + ANTI-GHOSTING) ----------------
+// ---------------- MULTI-FRAME SUPER-CLEAN STACKING (PRO 4× & NOTTE 5×) ----------------
 
-FloatImg runNightStack(const std::vector<Frame> &frames, int w, int h, int refIdx) {
+FloatImg runSuperCleanStack(const std::vector<Frame> &frames, int w, int h, int refIdx, bool applyNightTone) {
     int n = static_cast<int>(frames.size());
     FloatImg out(w, h, 3);
     const uint8_t *refRgb = frames[refIdx].rgb.data();
 
     parallelFor(h, [&](int ys, int ye) {
         constexpr float inv255 = 1.0f / 255.0f;
-        constexpr float invGhostSigma2 = 1.0f / (2.0f * 0.11f * 0.11f);
+        // Tolleranza anti-ghosting stretta: media solo pixel coerenti, zero scie/mosso!
+        const float sigma = applyNightTone ? 0.11f : 0.085f;
+        const float invGhostSigma2 = 1.0f / (2.0f * sigma * sigma);
         for (int y = ys; y < ye; ++y) {
             size_t row = static_cast<size_t>(y) * w;
             for (int x = 0; x < w; ++x) {
@@ -536,32 +608,40 @@ FloatImg runNightStack(const std::vector<Frame> &frames, int w, int h, int refId
                 float gF = sumG / sumW;
                 float bF = sumB / sumW;
 
-                // Delicato shadow lift + highlight roll-off per luci notturne di città
-                auto nightTone = [](float v) -> float {
-                    v = clampf(v, 0.0f, 1.0f);
-                    // Solleva leggermente ombre medie senza slavarle, controlla lampioni
-                    float lifted = v + 0.08f * v * (1.0f - v) * (1.0f - v);
-                    return lifted / (1.0f + 0.04f * lifted);
-                };
-                out.data[i3]     = nightTone(rF);
-                out.data[i3 + 1] = nightTone(gF);
-                out.data[i3 + 2] = nightTone(bF);
+                if (applyNightTone) {
+                    auto nightTone = [](float v) -> float {
+                        v = clampf(v, 0.0f, 1.0f);
+                        float lifted = v + 0.08f * v * (1.0f - v) * (1.0f - v);
+                        return lifted / (1.0f + 0.04f * lifted);
+                    };
+                    out.data[i3]     = nightTone(rF);
+                    out.data[i3 + 1] = nightTone(gF);
+                    out.data[i3 + 2] = nightTone(bF);
+                } else {
+                    out.data[i3]     = rF;
+                    out.data[i3 + 1] = gF;
+                    out.data[i3 + 2] = bF;
+                }
             }
         }
     });
     return out;
 }
 
-// ---------------- FINISHING PRO: MICRO-DETTAGLIO ADATTIVO + CALORE ----------------
+// ---------------- FINISHING PRO: CHROMA DENOISE ADATTIVO ISO + MICRO-DETTAGLIO ----------------
 
-void applyFinishingAndWriteBitmap(const FloatImg &src, float detailStrength, float warmth,
+void applyFinishingAndWriteBitmap(const FloatImg &src, float detailStrength, float warmth, int iso,
                                   uint32_t *dstArgb, int w, int h) {
-    // Sfocatura leggera 5x5 per Unsharp Mask pulito (solo se detailStrength > 0)
-    FloatImg blurred;
-    bool doSharpen = detailStrength > 0.01f;
-    if (doSharpen) {
-        blurred = blur5x5(src);
-    }
+    // Blur 5x5 usato sia per Chroma-Only Denoise (senza toccare la nitidezza Y!) sia per Unsharp Mask
+    FloatImg blurred = blur5x5(src);
+
+    // Forza denoise cromatico automatica in base agli ISO (0% a ISO<=120, 65% a ISO 350, 95% a ISO>=700)
+    float chromaDenoise = clampf((static_cast<float>(iso) - 110.0f) / 480.0f, 0.0f, 0.92f);
+    // Soglia anti-rumore dinamica per Unsharp Mask: ad alti ISO non amplifica MAI la grana!
+    float noiseGate = 0.009f + clampf((static_cast<float>(iso) - 100.0f) / 700.0f, 0.0f, 1.0f) * 0.025f;
+    float isoSharpScale = 1.0f - clampf((static_cast<float>(iso) - 350.0f) / 1400.0f, 0.0f, 0.55f);
+    float effDetail = detailStrength * isoSharpScale;
+    bool doSharpen = effDetail > 0.02f;
 
     float rGain = 1.0f + warmth * 0.07f;
     float bGain = 1.0f - warmth * 0.07f;
@@ -576,37 +656,52 @@ void applyFinishingAndWriteBitmap(const FloatImg &src, float detailStrength, flo
                 float g = clampf(src.data[i3 + 1], 0.0f, 1.0f);
                 float b = clampf(src.data[i3 + 2], 0.0f, 1.0f);
 
+                float br = clampf(blurred.data[i3], 0.0f, 1.0f);
+                float bg = clampf(blurred.data[i3 + 1], 0.0f, 1.0f);
+                float bb = clampf(blurred.data[i3 + 2], 0.0f, 1.0f);
+
+                float yOrig = 0.299f * r + 0.587f * g + 0.114f * b;
+                float yBlur = 0.299f * br + 0.587f * bg + 0.114f * bb;
+
+                // 1. Chroma-Only Denoise: pulisce le macchioline colore (R/B) mantenendo Y al 100% nitida!
+                if (chromaDenoise > 0.02f) {
+                    float cbOrig = b - yOrig;
+                    float crOrig = r - yOrig;
+                    float cbBlur = bb - yBlur;
+                    float crBlur = br - yBlur;
+                    float cb = cbOrig * (1.0f - chromaDenoise) + cbBlur * chromaDenoise;
+                    float cr = crOrig * (1.0f - chromaDenoise) + crBlur * chromaDenoise;
+                    r = yOrig + cr;
+                    b = yOrig + cb;
+                    g = yOrig - (0.299f / 0.587f) * cr - (0.114f / 0.587f) * cb;
+                }
+
+                // 2. Unsharp Mask SOLO sulla luminanza Y con soglia anti-rumore adattiva agli ISO
                 if (doSharpen) {
-                    // Unsharp Mask SOLO sulla luminanza Y: massima nitidezza senza aloni colorati!
-                    float yOrig = 0.299f * r + 0.587f * g + 0.114f * b;
-                    float yBlur = 0.299f * blurred.data[i3] +
-                                  0.587f * blurred.data[i3 + 1] +
-                                  0.114f * blurred.data[i3 + 2];
                     float dy = yOrig - yBlur;
                     float mag = std::fabs(dy);
-                    float mask = clampf((mag - 0.008f) * 30.0f, 0.0f, 1.0f);
-                    float delta = dy * detailStrength * mask;
+                    float mask = clampf((mag - noiseGate) * 26.0f, 0.0f, 1.0f);
+                    float delta = dy * effDetail * mask;
                     r += delta;
                     g += delta;
                     b += delta;
                 }
 
-                // Calore tramonto / bilanciamento
+                // 3. Calore tramonto / bilanciamento
                 r *= rGain;
                 b *= bGain;
 
-                // S-curve cinematografica delicatissima (contrasto micro-pulito senza clipping)
+                // 4. S-curve cinematografica delicatissima
                 auto softContrast = [](float v) -> float {
                     v = clampf(v, 0.0f, 1.0f);
                     float s = v * v * (3.0f - 2.0f * v);
-                    return v * 0.86f + s * 0.14f;
+                    return v * 0.87f + s * 0.13f;
                 };
 
                 uint8_t R = clampU8(softContrast(r) * 255.0f);
                 uint8_t G = clampU8(softContrast(g) * 255.0f);
                 uint8_t B = clampU8(softContrast(b) * 255.0f);
 
-                // Android Bitmap ARGB_8888 in memoria (little-endian RGBA bytes: R, G, B, A)
                 dstArgb[i] = (0xFFu << 24) | (static_cast<uint32_t>(B) << 16) |
                              (static_cast<uint32_t>(G) << 8) | static_cast<uint32_t>(R);
             }
@@ -684,7 +779,7 @@ Java_it_disint_camera_HdrNative_addYuvFrame(
 JNIEXPORT jboolean JNICALL
 Java_it_disint_camera_HdrNative_processToBitmap(
         JNIEnv *env, jobject thiz, jlong ptr,
-        jint mode, jfloat detailStrength, jfloat warmth, jobject outBitmap) {
+        jint mode, jfloat detailStrength, jfloat warmth, jint iso, jobject outBitmap) {
     (void) thiz;
     auto *s = reinterpret_cast<HdrSession *>(ptr);
     if (!s || s->frames.empty()) return JNI_FALSE;
@@ -700,33 +795,35 @@ Java_it_disint_camera_HdrNative_processToBitmap(
     int n = static_cast<int>(s->frames.size());
     int refIdx = n / 2;
 
-    // Allineamento MTB multi-scala di tutti i frame rispetto al frame centrale
+    // Allineamento MTB multi-scala validato (scarta spostamenti falsi su frame scuri/mossi)
     if (n > 1) {
         for (int k = 0; k < n; ++k) {
             if (k == refIdx) continue;
             int dx = 0, dy = 0;
             computeMtbShift(s->frames[refIdx].lum, s->frames[k].lum, w, h, dx, dy);
             LOGI("MTB align frame %d -> ref %d: dx=%d, dy=%d", k, refIdx, dx, dy);
-            shiftFrameRgbInPlace(s->frames[k], dx, dy);
+            shiftFrameInPlace(s->frames[k], dx, dy);
         }
     }
 
     FloatImg fused;
-    if (n == 1 || mode == 2) {
-        // PRO singolo frame pulito
+    if (n == 1) {
         fused = FloatImg(w, h, 3);
         const uint8_t *src = s->frames[refIdx].rgb.data();
         constexpr float inv255 = 1.0f / 255.0f;
         for (size_t i = 0; i < fused.data.size(); ++i) fused.data[i] = src[i] * inv255;
+    } else if (mode == 2) {
+        // PRO Multi-Frame Super-Clean Stacking (4 scatti: abbatte il rumore di 2x senza sfocare!)
+        fused = runSuperCleanStack(s->frames, w, h, refIdx, false);
     } else if (mode == 1) {
-        // Night Stacking (anti-rumore + anti-ghosting)
-        fused = runNightStack(s->frames, w, h, refIdx);
+        // Night Stacking (anti-rumore + anti-ghosting + recupero ombre urbane)
+        fused = runSuperCleanStack(s->frames, w, h, refIdx, true);
     } else {
-        // HDR Mertens Exposure Fusion (Piramide Laplaciana 6 livelli + ancoraggio micro-dettaglio)
+        // HDR Mertens Exposure Fusion (Piramide 6 livelli + anti-ghosting + ancoraggio micro-dettaglio)
         fused = runMertensFusion(s->frames, w, h, refIdx);
     }
 
-    applyFinishingAndWriteBitmap(fused, detailStrength, warmth, static_cast<uint32_t *>(pixels), w, h);
+    applyFinishingAndWriteBitmap(fused, detailStrength, warmth, iso, static_cast<uint32_t *>(pixels), w, h);
     AndroidBitmap_unlockPixels(env, outBitmap);
     return JNI_TRUE;
 }

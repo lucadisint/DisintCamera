@@ -1,11 +1,11 @@
 package it.disint.camera
 
 import android.graphics.Bitmap
+import android.graphics.Matrix
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
-import kotlin.math.sqrt
 
 enum class SceneKind(val label: String, val icon: String) {
     SUNSET("Alba / Tramonto", "🌅"),
@@ -49,12 +49,27 @@ class SceneAnalyzer {
     private var pendingSceneFrames: Int = 0
     private var initialized = false
 
-    fun analyze(bmp: Bitmap, rollDeg: Float, lastIso: Int, lastExpNs: Long): BestShotAnalysis {
-        val w = bmp.width
-        val h = bmp.height
+    fun analyze(
+        bmp: Bitmap,
+        rollDeg: Float,
+        deviceOrientationDeg: Int,
+        lastIso: Int,
+        lastExpNs: Long
+    ): BestShotAnalysis {
+        // Se il telefono è in orizzontale (90° o 270°) o capovolto (180°), ruota la piccola bitmap
+        // nell'orientamento reale del mondo così cielo, orizzonte e frecce guida sono sempre esatti!
+        val orientedBmp = if (deviceOrientationDeg != 0) {
+            val m = Matrix().apply { postRotate(deviceOrientationDeg.toFloat()) }
+            Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, false)
+        } else {
+            bmp
+        }
+        val w = orientedBmp.width
+        val h = orientedBmp.height
         val nPix = (w * h).coerceAtLeast(1)
         val px = IntArray(nPix)
-        bmp.getPixels(px, 0, w, 0, 0, w, h)
+        orientedBmp.getPixels(px, 0, w, 0, 0, w, h)
+        if (orientedBmp !== bmp) orientedBmp.recycle()
 
         val lumArr = IntArray(nPix)
         val rawHist = IntArray(64)

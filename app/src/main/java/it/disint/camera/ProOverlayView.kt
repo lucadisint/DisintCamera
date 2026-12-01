@@ -16,6 +16,7 @@ class ProOverlayView(context: Context) : View(context) {
     private val warmthOverlayPaint = Paint()
 
     private var rollDeg: Float = 0f
+    private var deviceOrientationDeg: Int = 0
     private var histBins: FloatArray = FloatArray(64)
     private var clippedHighlightPct: Float = 0f
     private var bestShot: BestShotAnalysis? = null
@@ -87,8 +88,9 @@ class ProOverlayView(context: Context) : View(context) {
         textAlign = Paint.Align.CENTER
     }
 
-    fun updateLevel(deg: Float) {
+    fun updateLevel(deg: Float, orientationDeg: Int = 0) {
         rollDeg = deg
+        deviceOrientationDeg = orientationDeg
         invalidate()
     }
 
@@ -135,64 +137,75 @@ class ProOverlayView(context: Context) : View(context) {
             canvas.drawLine(0f, h * 2f / 3f, w, h * 2f / 3f, gridPaint)
         }
 
-        // 2. Livella orizzonte giroscopica al centro
+        // 2. Livella orizzonte giroscopica al centro (ruota correttamente anche in orizzontale 90°/270°!)
+        val hudRotateDeg = ((360 - deviceOrientationDeg) % 360).toFloat()
+        val isLandscape = (deviceOrientationDeg == 90 || deviceOrientationDeg == 270)
+        val cx = w / 2f
+        val cy = h / 2f
+
         if (showLevel) {
             val isLevel = abs(rollDeg) <= 1.1f
             levelPaint.color = if (isLevel) Color.parseColor("#34D399") else Color.argb(200, 255, 255, 255)
-            val cx = w / 2f
-            val cy = h / 2f
-            val halfLen = w * 0.14f
+            val halfLen = (if (isLandscape) h else w) * 0.14f
 
+            // Tacche fisse allineate all'orientamento corrente (verticale o orizzontale)
+            canvas.save()
+            canvas.rotate(hudRotateDeg, cx, cy)
             canvas.drawLine(cx - halfLen - 22f, cy, cx - halfLen - 8f, cy, levelPaint)
             canvas.drawLine(cx + halfLen + 8f, cy, cx + halfLen + 22f, cy, levelPaint)
+            canvas.restore()
 
+            // Barra rotante agganciata all'orizzonte reale della gravità
             canvas.save()
-            canvas.rotate(-rollDeg, cx, cy)
+            canvas.rotate(hudRotateDeg - rollDeg, cx, cy)
             canvas.drawLine(cx - halfLen, cy, cx - 16f, cy, levelPaint)
             canvas.drawLine(cx + 16f, cy, cx + halfLen, cy, levelPaint)
             canvas.restore()
         }
 
-        // 3. Guida Visiva "SCATTO MIGLIORE" (Cerchio target + pallino centrale + badge scena/punteggio)
+        // 3. Guida Visiva "SCATTO MIGLIORE" (orientata automaticamente in verticale e orizzontale!)
         val bs = bestShot
         if (showBestShotCoach && bs != null) {
-            val cx = w / 2f
-            val cy = h / 2f
+            canvas.save()
+            // Ruota l'intero HUD del coach nell'orientamento del telefono così testo, badge e target
+            // sono sempre dritti e leggibili sia in verticale sia in orizzontale!
+            canvas.rotate(hudRotateDeg, cx, cy)
+            val vw = if (isLandscape) h else w
+            val vh = if (isLandscape) w else h
+            val vLeft = cx - vw / 2f
+            val vTop = cy - vh / 2f
 
-            // Direzione di movimento: porta il pallino centrale dentro il cerchio target!
             val dx = (bs.targetNormX - bs.currentNormX).coerceIn(-0.24f, 0.24f)
             val dy = (bs.targetNormY - bs.currentNormY).coerceIn(-0.24f, 0.24f)
-            val tx = cx - dx * w
-            val ty = cy - dy * h
+            val tx = cx - dx * vw
+            val ty = cy - dy * vh
             val distPx = hypot(tx - cx, ty - cy)
 
             val accent = when {
-                bs.isPerfect -> Color.parseColor("#34D399") // Verde smeraldo: scatto perfetto!
-                bs.qualityScore >= 75 -> Color.parseColor("#FBBF24") // Oro: quasi perfetto
-                else -> Color.parseColor("#38BDF8") // Azzurro guida
+                bs.isPerfect -> Color.parseColor("#34D399")
+                bs.qualityScore >= 75 -> Color.parseColor("#FBBF24")
+                else -> Color.parseColor("#38BDF8")
             }
 
-            // Linea tratteggiata dal centro verso il target (solo quando non ancora allineato)
             if (!bs.isPerfect && distPx > 26f) {
                 guideLinePaint.color = Color.argb(175, Color.red(accent), Color.green(accent), Color.blue(accent))
                 canvas.drawLine(cx, cy, tx, ty, guideLinePaint)
             }
 
-            // Cerchio Target ("Punto Ideale")
             val targetR = if (bs.isPerfect) 34f else 30f
             targetFillPaint.color = Color.argb(if (bs.isPerfect) 65 else 30, Color.red(accent), Color.green(accent), Color.blue(accent))
             targetRingPaint.color = accent
             canvas.drawCircle(tx, ty, targetR, targetFillPaint)
             canvas.drawCircle(tx, ty, targetR, targetRingPaint)
 
-            // Pallino centrale di mira (si allinea dentro il cerchio target!)
             targetFillPaint.color = if (bs.isPerfect) accent else Color.WHITE
             canvas.drawCircle(cx, cy, if (bs.isPerfect) 12f else 9f, targetFillPaint)
 
-            // Badge in alto a sinistra: Scena rilevata + Punteggio + Impostazione scelta
-            val badgeLeft = 22f
-            val badgeTop = 20f
-            val title = "${bs.scene.icon} ${bs.scene.label}  ·  ${bs.qualityScore}%"
+            // Badge in alto a sinistra rispetto all'orientamento corrente
+            val badgeLeft = vLeft + 22f
+            val badgeTop = vTop + 20f
+            val orientTag = if (isLandscape) " ▭" else ""
+            val title = "${bs.scene.icon} ${bs.scene.label}$orientTag  ·  ${bs.qualityScore}%"
             val warmthTxt = when (bs.recommendedWarmth) { 0 -> "Neutro"; 2 -> "Caldo+"; else -> "Tram." }
             val detailTxt = when (bs.recommendedDetail) { 0 -> "Morb."; 2 -> "Ultra"; else -> "Nitido" }
             val evTxt = if (abs(bs.recommendedEv) > 0.05f) String.format(" · EV%+.1f", bs.recommendedEv) else ""
@@ -209,17 +222,19 @@ class ProOverlayView(context: Context) : View(context) {
             canvas.drawText(title, badgeLeft + 17f, badgeTop + 34f, coachTitlePaint)
             canvas.drawText(sub, badgeLeft + 17f, badgeTop + 65f, coachSubPaint)
 
-            // Pillola guida direzionale in alto-basso (sopra il banner stato)
+            // Pillola guida direzionale in basso rispetto all'orientamento corrente
             val tipText = bs.guidanceText
             val tipW = tipTextPaint.measureText(tipText) + 46f
             val tipH = 54f
-            val tipTop = h - 128f
+            val tipTop = vTop + vh - 120f
             val tipRect = RectF(cx - tipW / 2f, tipTop, cx + tipW / 2f, tipTop + tipH)
             canvas.drawRoundRect(tipRect, 27f, 27f, tipPillBgPaint)
             coachStrokePaint.color = accent
             canvas.drawRoundRect(tipRect, 27f, 27f, coachStrokePaint)
             tipTextPaint.color = if (bs.isPerfect) accent else Color.WHITE
             canvas.drawText(tipText, cx, tipTop + 36f, tipTextPaint)
+
+            canvas.restore()
         }
 
         // 4. Istogramma luminanza live + spia alte luci bruciate (in alto a destra)

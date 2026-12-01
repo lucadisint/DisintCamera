@@ -28,6 +28,7 @@ object HdrNative {
         mode: Int,
         detailStrength: Float,
         warmth: Float,
+        iso: Int,
         outBitmap: Bitmap
     ): Boolean
 

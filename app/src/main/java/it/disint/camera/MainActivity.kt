@@ -394,6 +394,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                             sceneAnalyzer.analyze(
                                 bmp = bmp,
                                 rollDeg = currentRollDeg,
+                                deviceOrientationDeg = deviceOrientationDeg,
                                 lastIso = cameraController.lastIso,
                                 lastExpNs = cameraController.lastExposureNs
                             )
@@ -561,8 +562,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     setMargins(dp(5), 0, dp(5), 0)
                 }
                 setOnClickListener {
-                    cameraController.currentZoom = z
-                    cameraController.updatePreviewRequest()
+                    cameraController.selectZoom(z)
                     refreshZoomRow()
                 }
             })
@@ -641,21 +641,31 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     override fun onSensorChanged(event: SensorEvent) {
         val ax = event.values[0]
         val ay = event.values[1]
-        // Angolo di roll rispetto all'orizzonte (in gradi)
+        val az = event.values[2]
+        // Se il telefono è quasi piatto (punta dritto in alto/basso), mantieni l'ultimo orientamento valido
+        if (abs(az) > 8.6f) return
+
+        // Angolo di roll rispetto all'orizzonte (-180..+180 gradi)
         val angleRad = atan2(ax.toDouble(), ay.toDouble())
         val deg = Math.toDegrees(angleRad).toFloat()
-        // Determina orientamento scatto (0, 90, 180, 270) e roll locale rispetto all'orizzonte più vicino
-        val nearest = (((deg + 45f) / 90f).toInt() * 90)
-        val localRoll = deg - nearest
-        currentRollDeg = localRoll
-        overlayView.updateLevel(localRoll)
 
-        deviceOrientationDeg = when {
-            deg in -45f..45f -> 0
-            deg > 45f && deg <= 135f -> 270
-            deg < -45f && deg >= -135f -> 90
-            else -> 180
+        // Usa round() (NON toInt(), che troncava verso 0 i gradi negativi come -90°!)
+        val nearest = (kotlin.math.round(deg / 90f) * 90f)
+        var localRoll = deg - nearest
+        if (localRoll > 45f) localRoll -= 90f
+        if (localRoll < -45f) localRoll += 90f
+        currentRollDeg = localRoll
+
+        // Orientamento discreto con isteresi ±8° per evitare sfarfallii vicino a 45°
+        val newOrient = when {
+            deg in -38f..38f -> 0
+            deg in 52f..128f -> 270
+            deg in -128f..-52f -> 90
+            deg > 142f || deg < -142f -> 180
+            else -> deviceOrientationDeg
         }
+        deviceOrientationDeg = newOrient
+        overlayView.updateLevel(localRoll, deviceOrientationDeg)
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
