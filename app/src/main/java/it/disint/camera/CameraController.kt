@@ -80,8 +80,10 @@ class CameraController(
     @Volatile var currentZoom: Float = 1.0f
     @Volatile var evBias: Float = 0.0f
     @Volatile var aeLocked: Boolean = false
-    @Volatile private var lastExposureNs: Long = 10_000_000L // 1/100s fallback
-    @Volatile private var lastIso: Int = 100
+    @Volatile var lastExposureNs: Long = 10_000_000L // 1/100s fallback
+        private set
+    @Volatile var lastIso: Int = 100
+        private set
     @Volatile private var lastPostRawBoost: Int = 100
     @Volatile private var isCapturing: Boolean = false
 

@@ -13,6 +13,7 @@ import android.hardware.SensorManager
 import android.net.Uri
 import android.os.Bundle
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.TextureView
 import android.view.View
@@ -25,7 +26,9 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import kotlinx.coroutines.*
 import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.atan2
+import kotlin.math.roundToInt
 
 class MainActivity : AppCompatActivity(), SensorEventListener {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -38,6 +41,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private lateinit var thumbView: ImageView
     private lateinit var lockBtn: TextView
     private lateinit var evLabel: TextView
+    private lateinit var evSeek: SeekBar
     private lateinit var zoomRow: LinearLayout
     private lateinit var modeRow: LinearLayout
     private lateinit var timerBtn: TextView
@@ -49,7 +53,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private lateinit var cameraController: CameraController
     private lateinit var sensorManager: SensorManager
     private var accelSensor: Sensor? = null
+    private val sceneAnalyzer = SceneAnalyzer()
 
+    private var isAutoBestMode: Boolean = true
+    private var manualStyleOverride: Boolean = false
+    private var manualEvOverride: Boolean = false
     private var selectedMode: CaptureMode = CaptureMode.HDR3
     private var timerSeconds: Int = 0 // 0, 2, 5
     private var warmthLevel: Int = 1 // 0 = Neutro, 1 = Tramonto (+0.40), 2 = Caldo (+0.85)
@@ -58,6 +66,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private var lastSavedUri: Uri? = null
     private var isShooting: Boolean = false
     private var deviceOrientationDeg: Int = 0
+    private var currentRollDeg: Float = 0f
+    private var wasPerfectFrame: Boolean = false
     private var histJob: Job? = null
 
     private val camPermLauncher = registerForActivityResult(
@@ -99,7 +109,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             overlayView.invalidate()
             refreshTopChips()
         }
-        warmthBtn = makeTopChip("☀ Tramonto") {
+        warmthBtn = makeTopChip("☀ Tram.") {
+            manualStyleOverride = true
             warmthLevel = (warmthLevel + 1) % 3
             refreshTopChips()
             val msg = when (warmthLevel) {
@@ -110,6 +121,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             showBanner(msg, autoHideMs = 2200L)
         }
         detailBtn = makeTopChip("✦ Nitido") {
+            manualStyleOverride = true
             detailLevel = (detailLevel + 1) % 3
             refreshTopChips()
             val msg = when (detailLevel) {
@@ -210,17 +222,21 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             setTextColor(Color.parseColor("#FBBF24"))
             width = dp(62)
             setOnClickListener {
+                manualEvOverride = false
                 cameraController.evBias = 0f
                 evLabel.text = "EV 0.0"
+                evSeek.progress = 30
                 cameraController.updatePreviewRequest()
             }
         }
-        val evSeek = SeekBar(this).apply {
+        evSeek = SeekBar(this).apply {
             max = 60 // -3.0 .. +3.0 a passi di 0.1
             progress = 30
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                    if (!fromUser) return
+                    manualEvOverride = true
                     val ev = (p - 30) / 10f
                     cameraController.evBias = ev
                     evLabel.text = String.format(Locale.US, "EV %+.1f", ev)
@@ -370,40 +386,73 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         histJob?.cancel()
         histJob = scope.launch {
             while (isActive) {
-                delay(280L)
+                delay(260L)
                 if (!isShooting && textureView.isAvailable) {
-                    val bmp = try { textureView.getBitmap(96, 72) } catch (_: Exception) { null }
+                    val bmp = try { textureView.getBitmap(120, 90) } catch (_: Exception) { null }
                     if (bmp != null) {
-                        val (bins, clipPct) = withContext(Dispatchers.Default) {
-                            computeHistogram(bmp)
+                        val analysis = withContext(Dispatchers.Default) {
+                            sceneAnalyzer.analyze(
+                                bmp = bmp,
+                                rollDeg = currentRollDeg,
+                                lastIso = cameraController.lastIso,
+                                lastExpNs = cameraController.lastExposureNs
+                            )
                         }
                         bmp.recycle()
-                        overlayView.updateHistogram(bins, clipPct)
+
+                        overlayView.showBestShotCoach = isAutoBestMode
+                        overlayView.updateBestShot(analysis)
+
+                        if (isAutoBestMode) {
+                            applyBestShotRecommendation(analysis)
+                        } else {
+                            wasPerfectFrame = false
+                        }
                     }
                 }
             }
         }
     }
 
-    private fun computeHistogram(bmp: Bitmap): Pair<FloatArray, Float> {
-        val w = bmp.width
-        val h = bmp.height
-        val px = IntArray(w * h)
-        bmp.getPixels(px, 0, w, 0, 0, w, h)
-        val raw = IntArray(64)
-        var clipped = 0
-        for (c in px) {
-            val r = (c shr 16) and 0xFF
-            val g = (c shr 8) and 0xFF
-            val b = c and 0xFF
-            val lum = (77 * r + 150 * g + 29 * b) shr 8
-            raw[(lum shr 2).coerceIn(0, 63)]++
-            if (r >= 250 && g >= 250 && b >= 250) clipped++
+    private fun applyBestShotRecommendation(a: BestShotAnalysis) {
+        selectedMode = a.recommendedMode
+
+        var chipsChanged = false
+        if (!manualStyleOverride) {
+            if (warmthLevel != a.recommendedWarmth) {
+                warmthLevel = a.recommendedWarmth
+                chipsChanged = true
+            }
+            if (detailLevel != a.recommendedDetail) {
+                detailLevel = a.recommendedDetail
+                chipsChanged = true
+            }
         }
-        val maxBin = (raw.maxOrNull() ?: 1).coerceAtLeast(1)
-        val norm = FloatArray(64) { raw[it].toFloat() / maxBin.toFloat() }
-        val clipPct = (clipped * 100f) / px.size.coerceAtLeast(1)
-        return norm to clipPct
+        if (chipsChanged) refreshTopChips()
+
+        if (!manualEvOverride && abs(cameraController.evBias - a.recommendedEv) > 0.05f) {
+            cameraController.evBias = a.recommendedEv
+            evLabel.text = String.format(Locale.US, "EV %+.1f", a.recommendedEv)
+            evSeek.progress = (30 + (a.recommendedEv * 10f).roundToInt()).coerceIn(0, 60)
+            cameraController.updatePreviewRequest()
+        }
+
+        // Aggiorna pulsante scatto con bordo verde smeraldo + micro-vibrazione al raggiungimento dello Scatto Perfetto!
+        shutterBtn.text = "★\n${selectedMode.label}"
+        updateShutterRing(isPerfect = a.isPerfect)
+        if (a.isPerfect && !wasPerfectFrame) {
+            overlayView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        }
+        wasPerfectFrame = a.isPerfect
+    }
+
+    private fun updateShutterRing(isPerfect: Boolean) {
+        val strokeHex = if (isAutoBestMode && isPerfect) "#34D399" else "#FBBF24"
+        shutterBtn.background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(Color.parseColor("#F8FAFC"))
+            setStroke(dp(4), Color.parseColor(strokeHex))
+        }
     }
 
     private fun triggerCapture() {
@@ -522,26 +571,63 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
     private fun refreshModeRow() {
         modeRow.removeAllViews()
+
+        // 1. Modalità intelligente "★ AUTO" (Scatto Migliore)
+        modeRow.addView(TextView(this).apply {
+            text = "★ AUTO"
+            gravity = Gravity.CENTER
+            textSize = 11.5f
+            maxLines = 1
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(if (isAutoBestMode) Color.parseColor("#0A101D") else Color.parseColor("#FBBF24"))
+            background = if (isAutoBestMode) pillBg("#FBBF24", "#FBBF24", 18) else pillBg("#1C1A10", "#6B5314", 18)
+            setPadding(dp(4), dp(7), dp(4), dp(7))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.15f).apply {
+                setMargins(dp(2), 0, dp(2), 0)
+            }
+            setOnClickListener {
+                isAutoBestMode = true
+                manualStyleOverride = false
+                manualEvOverride = false
+                overlayView.showBestShotCoach = true
+                overlayView.invalidate()
+                shutterBtn.text = "★\n${selectedMode.label}"
+                updateShutterRing(isPerfect = false)
+                refreshModeRow()
+                showBanner("★ Scatto Migliore attivo: guida l'inquadratura e imposta automaticamente la qualità ottimale", autoHideMs = 3000L)
+            }
+        })
+
+        // 2. Modalità manuali (HDR 3 | HDR 5 | NOTTE | PRO)
         CaptureMode.values().forEach { m ->
-            val active = m == selectedMode
+            val active = !isAutoBestMode && m == selectedMode
             modeRow.addView(TextView(this).apply {
                 text = m.label
                 gravity = Gravity.CENTER
-                textSize = 12.5f
+                textSize = 11.5f
+                maxLines = 1
                 typeface = Typeface.DEFAULT_BOLD
                 setTextColor(if (active) Color.parseColor("#052E16") else Color.parseColor("#CBD5E1"))
                 background = if (active) pillBg("#34D399", "#34D399", 18) else pillBg("#141C2E", "#26334D", 18)
-                setPadding(dp(6), dp(7), dp(6), dp(7))
+                setPadding(dp(4), dp(7), dp(4), dp(7))
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                    setMargins(dp(3), 0, dp(3), 0)
+                    setMargins(dp(2), 0, dp(2), 0)
                 }
                 setOnClickListener {
+                    isAutoBestMode = false
                     selectedMode = m
+                    overlayView.showBestShotCoach = false
+                    overlayView.invalidate()
                     shutterBtn.text = m.label
+                    updateShutterRing(isPerfect = false)
                     refreshModeRow()
                     showBanner("${m.label}: ${m.desc}", autoHideMs = 2200L)
                 }
             })
+        }
+
+        if (isAutoBestMode) {
+            shutterBtn.text = "★\n${selectedMode.label}"
         }
     }
 
@@ -561,6 +647,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         // Determina orientamento scatto (0, 90, 180, 270) e roll locale rispetto all'orizzonte più vicino
         val nearest = (((deg + 45f) / 90f).toInt() * 90)
         val localRoll = deg - nearest
+        currentRollDeg = localRoll
         overlayView.updateLevel(localRoll)
 
         deviceOrientationDeg = when {
