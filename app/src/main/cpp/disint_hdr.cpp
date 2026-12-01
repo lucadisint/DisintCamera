@@ -779,6 +779,66 @@ FloatImg runSuperCleanStack(const std::vector<Frame> &frames, int w, int h, int 
     return out;
 }
 
+// ---------------- SYNTHETIC HDR+ (MULTI-FRAME DENOISED BASE -> 3 SYNTHETIC EXPOSURES -> MERTENS) ----------------
+
+FloatImg runSyntheticHdrPlus(const std::vector<Frame> &frames, int w, int h, int refIdx) {
+    // 1. Prima fonde la raffica veloce a esposizione protetta in un unico frame ultra-pulito (zero mosso!)
+    FloatImg base = (frames.size() > 1)
+                    ? runSuperCleanStack(frames, w, h, refIdx, false)
+                    : [&]() {
+                        FloatImg f(w, h, 3);
+                        const uint8_t *src = frames[refIdx].rgb.data();
+                        constexpr float inv255 = 1.0f / 255.0f;
+                        for (size_t i = 0; i < f.data.size(); ++i) f.data[i] = src[i] * inv255;
+                        return f;
+                    }();
+
+    // 2. Genera 3 esposizioni sintetiche 100% co-allineate al pixel (zero ghosting possibile!):
+    //    - frame 0: originale (protegge cieli/luci alte)
+    //    - frame 1: schiaritura morbida mezzitoni (+0.85 EV)
+    //    - frame 2: apertura ombre pulite (+1.75 EV, pulita grazie allo stacking multi-frame!)
+    std::vector<Frame> synth(3);
+    const float gammas[3] = {1.0f, 0.74f, 0.52f};
+    const float gains[3]  = {1.0f, 1.08f, 1.22f};
+
+    for (int k = 0; k < 3; ++k) {
+        synth[k].w = w;
+        synth[k].h = h;
+        synth[k].rgb.resize(static_cast<size_t>(w) * h * 3);
+        synth[k].lum.resize(static_cast<size_t>(w) * h);
+        float gm = gammas[k];
+        float gn = gains[k];
+        parallelFor(h, [&](int ys, int ye) {
+            for (int y = ys; y < ye; ++y) {
+                size_t row = static_cast<size_t>(y) * w;
+                uint8_t *dstRgb = &synth[k].rgb[row * 3];
+                uint8_t *dstLum = &synth[k].lum[row];
+                for (int x = 0; x < w; ++x) {
+                    size_t i3 = (row + x) * 3;
+                    float r = clampf(base.data[i3], 0.0f, 1.0f);
+                    float g = clampf(base.data[i3 + 1], 0.0f, 1.0f);
+                    float b = clampf(base.data[i3 + 2], 0.0f, 1.0f);
+                    if (k > 0) {
+                        r = clampf(std::pow(r, gm) * gn, 0.0f, 1.0f);
+                        g = clampf(std::pow(g, gm) * gn, 0.0f, 1.0f);
+                        b = clampf(std::pow(b, gm) * gn, 0.0f, 1.0f);
+                    }
+                    uint8_t R = clampU8(r * 255.0f);
+                    uint8_t G = clampU8(g * 255.0f);
+                    uint8_t B = clampU8(b * 255.0f);
+                    dstRgb[x * 3]     = R;
+                    dstRgb[x * 3 + 1] = G;
+                    dstRgb[x * 3 + 2] = B;
+                    dstLum[x] = static_cast<uint8_t>((77 * R + 150 * G + 29 * B) >> 8);
+                }
+            }
+        });
+    }
+
+    // 3. Fonde le 3 esposizioni sintetiche con piramide Laplaciana Mertens a 6 livelli!
+    return runMertensFusion(synth, w, h, 1);
+}
+
 // ---------------- FINISHING PRO PULITO: ZERO ARTEFATTI CROMATICI + MICRO-DETTAGLIO Y ----------------
 
 void applyFinishingAndWriteBitmap(const FloatImg &src, float detailStrength, float warmth, int iso,
@@ -1008,7 +1068,10 @@ Java_it_disint_camera_HdrNative_processToBitmap(
     LOGI("Fusion using %d/%d aligned frames (refIdx=%d)", vn, n, newRefIdx);
 
     FloatImg fused;
-    if (vn == 1) {
+    if (mode == 3) {
+        // Synthetic HDR+ (stile Google HDR+: stacking veloce + 3 esposizioni sintetiche Mertens, ZERO mosso!)
+        fused = runSyntheticHdrPlus(validFrames, w, h, newRefIdx);
+    } else if (vn == 1) {
         fused = FloatImg(w, h, 3);
         const uint8_t *src = validFrames[0].rgb.data();
         constexpr float inv255 = 1.0f / 255.0f;

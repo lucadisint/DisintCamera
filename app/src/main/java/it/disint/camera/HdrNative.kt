@@ -11,6 +11,7 @@ object HdrNative {
     const val MODE_MERTENS_HDR = 0
     const val MODE_NIGHT_STACK = 1
     const val MODE_PRO_SINGLE = 2
+    const val MODE_SYNTHETIC_HDR = 3
 
     external fun createSession(width: Int, height: Int): Long
     external fun addYuvFrame(

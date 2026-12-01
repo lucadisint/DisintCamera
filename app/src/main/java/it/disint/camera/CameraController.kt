@@ -83,6 +83,11 @@ class CameraController(
         private set
     var supportsExtAuto: Boolean = false
         private set
+    private var extHdrSupportsZoom: Boolean = false
+    private var extNightSupportsZoom: Boolean = false
+    private var extAutoSupportsZoom: Boolean = false
+    private var supportsExposureTimePriority: Boolean = false
+    private var expTimeRange: Range<Long> = Range(100_000L, 1_000_000_000L)
     private var extHdrJpegSize: Size? = null
     private var extNightJpegSize: Size? = null
     private var extAutoJpegSize: Size? = null
@@ -90,13 +95,16 @@ class CameraController(
     private var extNightPrevSize: Size? = null
     private var extAutoPrevSize: Size? = null
 
-    // Stato live aggiornato dal preview
+    // Stato live aggiornato dal preview e dal giroscopio
     @Volatile var currentZoom: Float = 1.0f
     @Volatile var evBias: Float = 0.0f
     @Volatile var aeLocked: Boolean = false
+    @Volatile var currentGyroRadSec: Float = 0f
     @Volatile var lastExposureNs: Long = 10_000_000L
         private set
     @Volatile var lastIso: Int = 100
+        private set
+    @Volatile var activePhysicalId: String = ""
         private set
     @Volatile private var lastAeState: Int = CaptureResult.CONTROL_AE_STATE_INACTIVE
     @Volatile private var previewFrameCounter: Long = 0L
@@ -144,8 +152,17 @@ class CameraController(
 
         chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)?.let { evRange = it }
         chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.let { evStep = it.toFloat() }
+        chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)?.let { expTimeRange = it }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)?.let { zoomRange = it }
+        }
+        // Android 16 (API 36): verifica supporto CONTROL_AE_PRIORITY_MODE_SENSOR_EXPOSURE_TIME_PRIORITY
+        supportsExposureTimePriority = false
+        if (Build.VERSION.SDK_INT >= 36) {
+            try {
+                val pModes = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_PRIORITY_MODES) ?: IntArray(0)
+                supportsExposureTimePriority = pModes.contains(CameraMetadata.CONTROL_AE_PRIORITY_MODE_SENSOR_EXPOSURE_TIME_PRIORITY)
+            } catch (_: Exception) {}
         }
 
         // Sceglie un range FPS con minimo basso (es. [10, 30] o [15, 30]): evita che il preview forzi
@@ -215,16 +232,26 @@ class CameraController(
         supportsExtHdr = false
         supportsExtNight = false
         supportsExtAuto = false
+        extHdrSupportsZoom = false
+        extNightSupportsZoom = false
+        extAutoSupportsZoom = false
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
         try {
             val extChars = cameraManager.getCameraExtensionCharacteristics(id)
             val exts = extChars.supportedExtensions
+            fun hasZoomKey(extMode: Int): Boolean {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return false
+                return try {
+                    extChars.getAvailableCaptureRequestKeys(extMode).contains(CaptureRequest.CONTROL_ZOOM_RATIO)
+                } catch (_: Exception) { false }
+            }
             if (exts.contains(CameraExtensionCharacteristics.EXTENSION_HDR)) {
                 val jSizes = extChars.getExtensionSupportedSizes(CameraExtensionCharacteristics.EXTENSION_HDR, ImageFormat.JPEG)
                 val pSizes = extChars.getExtensionSupportedSizes(CameraExtensionCharacteristics.EXTENSION_HDR, SurfaceTexture::class.java)
                 extHdrJpegSize = pickBest43Size(jSizes, maxPixels = 16_000_000) ?: jSizes.maxByOrNull { it.width * it.height }
                 extHdrPrevSize = pickBest43Size(pSizes, maxWidth = 1920) ?: previewSize
                 supportsExtHdr = extHdrJpegSize != null
+                extHdrSupportsZoom = hasZoomKey(CameraExtensionCharacteristics.EXTENSION_HDR)
             }
             if (exts.contains(CameraExtensionCharacteristics.EXTENSION_NIGHT)) {
                 val jSizes = extChars.getExtensionSupportedSizes(CameraExtensionCharacteristics.EXTENSION_NIGHT, ImageFormat.JPEG)
@@ -232,6 +259,7 @@ class CameraController(
                 extNightJpegSize = pickBest43Size(jSizes, maxPixels = 16_000_000) ?: jSizes.maxByOrNull { it.width * it.height }
                 extNightPrevSize = pickBest43Size(pSizes, maxWidth = 1920) ?: previewSize
                 supportsExtNight = extNightJpegSize != null
+                extNightSupportsZoom = hasZoomKey(CameraExtensionCharacteristics.EXTENSION_NIGHT)
             }
             if (exts.contains(CameraExtensionCharacteristics.EXTENSION_AUTOMATIC)) {
                 val jSizes = extChars.getExtensionSupportedSizes(CameraExtensionCharacteristics.EXTENSION_AUTOMATIC, ImageFormat.JPEG)
@@ -239,12 +267,110 @@ class CameraController(
                 extAutoJpegSize = pickBest43Size(jSizes, maxPixels = 16_000_000) ?: jSizes.maxByOrNull { it.width * it.height }
                 extAutoPrevSize = pickBest43Size(pSizes, maxWidth = 1920) ?: previewSize
                 supportsExtAuto = extAutoJpegSize != null
+                extAutoSupportsZoom = hasZoomKey(CameraExtensionCharacteristics.EXTENSION_AUTOMATIC)
             }
         } catch (_: Exception) {
             supportsExtHdr = false
             supportsExtNight = false
             supportsExtAuto = false
         }
+    }
+
+    /**
+     * Genera un report diagnostico completo direttamente dall'hardware Camera2 del telefono
+     * (lenti fisiche, RAW_SENSOR, YUV_REPROCESSING, AE_PRIORITY_MODE, Extensions + Zoom keys).
+     */
+    fun buildHardwareDiagnosticsReport(): String {
+        val sb = StringBuilder()
+        sb.appendLine("=== DISINT CAMERA v2.2 HW DIAGNOSTICS ===")
+        sb.appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} | SDK ${Build.VERSION.SDK_INT} (${Build.VERSION.RELEASE})")
+        sb.appendLine("Main Camera ID: $cameraId | ZoomRange: ${zoomRange.lower}..${zoomRange.upper}")
+        sb.appendLine("Active Zoom: ${currentZoom}x | ActivePhysicalId: '${activePhysicalId.ifEmpty { "n/a" }}' | LastISO: $lastIso | Shutter: ${formatShutter(lastExposureNs)}")
+
+        val c = characteristics
+        if (c != null) {
+            val fps = c.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)?.joinToString(", ") { "[${it.lower},${it.upper}]" } ?: "n/a"
+            sb.appendLine("FPS Ranges: $fps (chosen: $lowIsoFpsRange)")
+            if (Build.VERSION.SDK_INT >= 36) {
+                val pModes = try {
+                    c.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_PRIORITY_MODES)?.joinToString(",") ?: "null"
+                } catch (_: Exception) { "err" }
+                sb.appendLine("AE_PRIORITY_MODES (API 36): [$pModes] (expPriority=$supportsExposureTimePriority)")
+            } else {
+                sb.appendLine("AE_PRIORITY_MODES: SDK < 36")
+            }
+            val caps = c.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
+            val hasRaw = caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW)
+            val hasYuvReproc = caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_YUV_REPROCESSING)
+            val hasMaxRes = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_ULTRA_HIGH_RESOLUTION_SENSOR)
+            } else false
+            sb.appendLine("Main Caps: RAW=$hasRaw | YUV_REPROC=$hasYuvReproc | ULTRA_HI_RES=$hasMaxRes")
+        }
+
+        // CameraExtensionCharacteristics
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            try {
+                val ec = cameraManager.getCameraExtensionCharacteristics(cameraId)
+                val exts = ec.supportedExtensions
+                sb.appendLine("Extensions supported: $exts")
+                for (em in exts) {
+                    val name = when (em) {
+                        CameraExtensionCharacteristics.EXTENSION_AUTOMATIC -> "AUTO"
+                        CameraExtensionCharacteristics.EXTENSION_HDR -> "HDR"
+                        CameraExtensionCharacteristics.EXTENSION_NIGHT -> "NIGHT"
+                        CameraExtensionCharacteristics.EXTENSION_BOKEH -> "BOKEH"
+                        CameraExtensionCharacteristics.EXTENSION_FACE_RETOUCH -> "RETOUCH"
+                        else -> "EXT_$em"
+                    }
+                    val maxJ = try { ec.getExtensionSupportedSizes(em, ImageFormat.JPEG).maxByOrNull { it.width * it.height } } catch (_: Exception) { null }
+                    val keysStr = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        val keys = try { ec.getAvailableCaptureRequestKeys(em) } catch (_: Exception) { emptySet() }
+                        val z = keys.contains(CaptureRequest.CONTROL_ZOOM_RATIO)
+                        val ev = keys.contains(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION)
+                        val af = keys.contains(CaptureRequest.CONTROL_AF_MODE)
+                        "zoom=$z ev=$ev af=$af"
+                    } else "api<33"
+                    sb.appendLine("  - $name: maxJPEG=$maxJ | $keysStr")
+                }
+            } catch (e: Exception) {
+                sb.appendLine("Extensions error: ${e.message}")
+            }
+        }
+
+        // Tutte le lenti posteriori (cameraIdList + physicalCameraIds)
+        val allIds = linkedSetOf<String>()
+        for (id in cameraManager.cameraIdList) {
+            try {
+                val ch = cameraManager.getCameraCharacteristics(id)
+                if (ch.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK) {
+                    allIds.add(id)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        allIds.addAll(ch.physicalCameraIds)
+                    }
+                }
+            } catch (_: Exception) {}
+        }
+        sb.appendLine("Back/Physical Lenses (${allIds.size}):")
+        for (id in allIds) {
+            try {
+                val ch = cameraManager.getCameraCharacteristics(id)
+                val fl = ch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: 0f
+                val sw = ch.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)?.width ?: 0f
+                val eq35 = if (sw > 0.1f) (fl * 36f / sw).roundToInt() else 0
+                val ap = ch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)?.firstOrNull() ?: 0f
+                val caps = ch.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
+                val hasRaw = caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW)
+                val map = ch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                val maxJ = map?.getOutputSizes(ImageFormat.JPEG)?.maxByOrNull { it.width * it.height }
+                val maxR = map?.getOutputSizes(ImageFormat.RAW_SENSOR)?.maxByOrNull { it.width * it.height }
+                val standalone = cameraManager.cameraIdList.contains(id)
+                sb.appendLine("  id=$id (${if (standalone) "pub" else "phys"}): f/$ap ${fl}mm (~${eq35}mm) | RAW=$hasRaw ($maxR) | JPEG=$maxJ")
+            } catch (e: Exception) {
+                sb.appendLine("  id=$id: err ${e.message}")
+            }
+        }
+        return sb.toString()
     }
 
     private fun pickBest43Size(sizes: List<Size>, maxPixels: Int = Int.MAX_VALUE, maxWidth: Int = Int.MAX_VALUE): Size? {
@@ -323,6 +449,9 @@ class CameraController(
 
             result.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { if (it > 0) lastExposureNs = it }
             result.get(CaptureResult.SENSOR_SENSITIVITY)?.let { if (it > 0) lastIso = it }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)?.let { activePhysicalId = it }
+            }
 
             val now = System.currentTimeMillis()
             if (now - lastUiUpdate > 350L) {
@@ -330,8 +459,10 @@ class CameraController(
                 val shutter = formatShutter(lastExposureNs)
                 val mp = ((captureSize.width * captureSize.height) / 1_000_000.0)
                 val zLbl = if (currentZoom < 1f) String.format(Locale.US, "%.1f×", currentZoom) else "${currentZoom.toInt()}×"
-                val aiTag = if ((supportsExtHdr || supportsExtNight || supportsExtAuto) && abs(currentZoom - 1.0f) < 0.15f) " ⚡AI" else ""
-                val resLabel = String.format(Locale.ITALY, "%s · %.0fMP%s", zLbl, mp, aiTag)
+                val physTag = if (activePhysicalId.isNotEmpty()) "[L$activePhysicalId]" else ""
+                val extAvail = canUseAnyExtensionAtCurrentZoom()
+                val aiTag = if (extAvail) " ⚡AI" else ""
+                val resLabel = String.format(Locale.ITALY, "%s%s · %.0fMP%s", zLbl, physTag, mp, aiTag)
                 onTelemetry(shutter, lastIso, resLabel)
             }
         }
@@ -396,14 +527,18 @@ class CameraController(
         val isMain1x = abs(currentZoom - 1.0f) < 0.15f
 
         try {
-            // PERCORSO 1: Samsung Hardware AI Extensions (Nightography / Hardware HDR / Auto AI) sulla lente 1x!
-            val targetExtMode: Int? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && isMain1x && !saveBrackets) {
+            // PERCORSO 1: Samsung Hardware AI Extensions (anche a 0.6x/3x/10x se getAvailableCaptureRequestKeys include CONTROL_ZOOM_RATIO!)
+            val canNight = supportsExtNight && (isMain1x || extNightSupportsZoom)
+            val canHdr = supportsExtHdr && (isMain1x || extHdrSupportsZoom)
+            val canAuto = supportsExtAuto && (isMain1x || extAutoSupportsZoom)
+
+            val targetExtMode: Int? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !saveBrackets) {
                 when {
-                    mode == CaptureMode.NIGHT && supportsExtNight -> CameraExtensionCharacteristics.EXTENSION_NIGHT
-                    mode == CaptureMode.NIGHT && supportsExtAuto -> CameraExtensionCharacteristics.EXTENSION_AUTOMATIC
-                    useHardwareAi && (mode == CaptureMode.HDR3 || mode == CaptureMode.HDR5) && supportsExtHdr -> CameraExtensionCharacteristics.EXTENSION_HDR
-                    useHardwareAi && (mode == CaptureMode.HDR3 || mode == CaptureMode.HDR5) && supportsExtAuto -> CameraExtensionCharacteristics.EXTENSION_AUTOMATIC
-                    useHardwareAi && mode == CaptureMode.PRO && supportsExtAuto -> CameraExtensionCharacteristics.EXTENSION_AUTOMATIC
+                    mode == CaptureMode.NIGHT && canNight -> CameraExtensionCharacteristics.EXTENSION_NIGHT
+                    mode == CaptureMode.NIGHT && canAuto -> CameraExtensionCharacteristics.EXTENSION_AUTOMATIC
+                    useHardwareAi && (mode == CaptureMode.HDR3 || mode == CaptureMode.HDR5) && canHdr -> CameraExtensionCharacteristics.EXTENSION_HDR
+                    useHardwareAi && (mode == CaptureMode.HDR3 || mode == CaptureMode.HDR5) && canAuto -> CameraExtensionCharacteristics.EXTENSION_AUTOMATIC
+                    useHardwareAi && mode == CaptureMode.PRO && canAuto -> CameraExtensionCharacteristics.EXTENSION_AUTOMATIC
                     else -> null
                 }
             } else null
@@ -430,7 +565,23 @@ class CameraController(
                 }
             }
 
-            // PERCORSO 2: Vero Bracketing Multi-Esposizione HDR 3 / HDR 5 su JPEG 100% con AE Hardware + Allineamento 2-Stadi!
+            // PERCORSO 2A: HDR+ Sintetico a mano libera (stile Google HDR+: raffica veloce anti-mosso col giroscopio,
+            // ZERO frame lenti a +2 EV!) quando scatti a mano libera senza timer e senza AEB+
+            if ((mode == CaptureMode.HDR3 || mode == CaptureMode.HDR5) && timerSeconds == 0 && !saveBrackets) {
+                val burstCount = if (mode == CaptureMode.HDR5) 4 else 3
+                return@withContext captureSyntheticHdrPlus(
+                    device = device,
+                    mode = mode,
+                    frameCount = burstCount,
+                    detailStrength = detailStrength,
+                    warmth = warmth,
+                    jpegRotation = jpegRotation,
+                    t0 = t0,
+                    onStep = onStep
+                )
+            }
+
+            // PERCORSO 2B: Vero Bracketing fisico Multi-Esposizione (-EV / 0 / +EV) con Timer (appoggiato) o AEB+
             if (mode == CaptureMode.HDR3 || mode == CaptureMode.HDR5) {
                 val isTele = currentZoom >= 2.5f
                 val offsets = when {
@@ -474,6 +625,115 @@ class CameraController(
         } finally {
             isCapturing = false
             updatePreviewRequest()
+        }
+    }
+
+    private fun canUseAnyExtensionAtCurrentZoom(): Boolean {
+        val isMain1x = abs(currentZoom - 1.0f) < 0.15f
+        return (supportsExtNight && (isMain1x || extNightSupportsZoom)) ||
+               (supportsExtHdr && (isMain1x || extHdrSupportsZoom)) ||
+               (supportsExtAuto && (isMain1x || extAutoSupportsZoom))
+    }
+
+    /**
+     * Scatta una raffica veloce di frame a esposizione protetta (-0.7 EV o 0 EV, NIENTE frame lenti a +2 EV!),
+     * sceglie il frame più fermo tramite giroscopio come riferimento e fonde in MODE_SYNTHETIC_HDR!
+     */
+    private fun captureSyntheticHdrPlus(
+        device: CameraDevice,
+        mode: CaptureMode,
+        frameCount: Int,
+        detailStrength: Float,
+        warmth: Float,
+        jpegRotation: Int,
+        t0: Long,
+        onStep: (String) -> Unit
+    ): SavedPhotoResult {
+        lockAutofocusBriefly()
+        // Leggera protezione luci alte (-0.6 EV in luce viva, 0 EV in luce bassa per non alzare rumore)
+        val protectEv = if (lastIso <= 200) -0.6f else 0.0f
+        val targetSteps = ((evBias + protectEv) / evStep).roundToInt().coerceIn(evRange.lower, evRange.upper)
+        updatePreviewRequest(customEvSteps = targetSteps, lockAwb = true)
+        Thread.sleep(120L)
+
+        data class GyroFrame(val bytes: ByteArray, val gyro: Float, val exp: Long, val iso: Int)
+        val shots = mutableListOf<GyroFrame>()
+
+        for (i in 0 until frameCount) {
+            onStep("HDR+ veloce ${i + 1}/$frameCount (anti-mosso)…")
+            val gBefore = currentGyroRadSec
+            val cap = captureSingleStillJpeg(device, customEvSteps = targetSteps, lockAf = true, jpegRotation = jpegRotation)
+            val gPeak = maxOf(gBefore, currentGyroRadSec)
+            if (cap != null) {
+                shots.add(GyroFrame(cap.first, gPeak, cap.second, cap.third))
+            }
+        }
+
+        previewBuilder?.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+        updatePreviewRequest()
+
+        if (shots.isEmpty()) {
+            throw IllegalStateException("Sensore occupato, riprova lo scatto")
+        }
+
+        // Ordina dal frame più fermo (giroscopio minore) al più mosso, e scarta eventuali frame molto mossi (>0.45 rad/s)
+        val sorted = shots.sortedBy { it.gyro }
+        val cleanShots = sorted.filterIndexed { idx, s -> idx == 0 || s.gyro < 0.45f }
+        val refExif = extractExifSummary(cleanShots[0].bytes, cleanShots[0].exp, cleanShots[0].iso)
+
+        var sessionPtr = 0L
+        var w = 0
+        var h = 0
+        try {
+            // Inserisce il frame più fermo per primo (e al centro della lista, che in C++ è refIdx = n/2!)
+            val ordered = mutableListOf<GyroFrame>()
+            if (cleanShots.size >= 3) {
+                ordered.add(cleanShots[1])
+                ordered.add(cleanShots[0]) // più fermo al centro!
+                for (k in 2 until cleanShots.size) ordered.add(cleanShots[k])
+            } else {
+                ordered.addAll(cleanShots)
+            }
+
+            for (s in ordered) {
+                val bmp = decodeUprightBitmap(s.bytes) ?: continue
+                if (sessionPtr == 0L) {
+                    w = bmp.width
+                    h = bmp.height
+                    sessionPtr = HdrNative.createSession(w, h)
+                }
+                if (bmp.width == w && bmp.height == h) {
+                    HdrNative.addBitmapFrame(sessionPtr, bmp)
+                }
+                bmp.recycle()
+            }
+
+            if (sessionPtr == 0L || w <= 0 || h <= 0) {
+                throw IllegalStateException("Errore decodifica HDR+")
+            }
+
+            onStep("HDR+ Sintetico C++ (${cleanShots.size}/${shots.size} frame fermi)…")
+            val outBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            val ok = HdrNative.processToBitmap(sessionPtr, HdrNative.MODE_SYNTHETIC_HDR, detailStrength, warmth, refExif.iso, outBmp)
+            if (!ok) {
+                outBmp.recycle()
+                throw IllegalStateException("Errore fusione HDR+")
+            }
+
+            onStep("Salvataggio JPG Qualità 100% in Galleria…")
+            val uri = saveBitmapJpegMaxQuality(outBmp, mode, refExif.expNs, refExif.iso, refExif)
+            val thumb = Bitmap.createScaledBitmap(outBmp, 160, (160f * outBmp.height / outBmp.width).toInt().coerceAtLeast(120), true)
+            outBmp.recycle()
+
+            val elapsed = (System.currentTimeMillis() - t0) / 1000.0
+            val summary = String.format(
+                Locale.ITALY,
+                "✓ %s+ (%d/%d fermi · ISO %d · %s) %.1fs",
+                mode.label, cleanShots.size, shots.size, refExif.iso, formatShutter(refExif.expNs), elapsed
+            )
+            return SavedPhotoResult(uri, thumb, summary)
+        } finally {
+            if (sessionPtr != 0L) HdrNative.releaseSession(sessionPtr)
         }
     }
 
@@ -588,14 +848,27 @@ class CameraController(
             cfgLatch.await(3000, TimeUnit.MILLISECONDS)
 
             val sess = extSession ?: return null
+            val applyExtZoom = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && when (extMode) {
+                CameraExtensionCharacteristics.EXTENSION_NIGHT -> extNightSupportsZoom
+                CameraExtensionCharacteristics.EXTENSION_HDR -> extHdrSupportsZoom
+                else -> extAutoSupportsZoom
+            }
+            val zVal = currentZoom.coerceIn(zoomRange.lower, zoomRange.upper)
+
             val prevReq = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
                 addTarget(extPrevSurf)
+                if (applyExtZoom && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    set(CaptureRequest.CONTROL_ZOOM_RATIO, zVal)
+                }
             }.build()
             sess.setRepeatingRequest(prevReq, exec, object : CameraExtensionSession.ExtensionCaptureCallback() {})
             Thread.sleep(280L)
 
             val stillReq = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
                 addTarget(extReader.surface)
+                if (applyExtZoom && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    set(CaptureRequest.CONTROL_ZOOM_RATIO, zVal)
+                }
                 set(CaptureRequest.JPEG_QUALITY, 100.toByte())
                 set(CaptureRequest.JPEG_ORIENTATION, jpegRotation)
             }.build()
@@ -651,6 +924,17 @@ class CameraController(
                 else CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
             )
             lowIsoFpsRange?.let { set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
+            // Android 16 (API 36): se supportato dall'hardware in interno/sera, fissa tempo OIS sicuro
+            // lasciando l'AE attivo così il sensore abbassa automaticamente gli ISO!
+            if (Build.VERSION.SDK_INT >= 36 && supportsExposureTimePriority && lastIso >= 350 && customEvSteps == null) {
+                val safeOisNs = when {
+                    currentZoom >= 8f -> 11_000_000L  // 1/90s su 10x
+                    currentZoom >= 2.5f -> 22_000_000L // 1/45s su 3x
+                    else -> 55_000_000L                // 1/18s su 1x/0.6x con OIS
+                }.coerceIn(expTimeRange.lower, expTimeRange.upper)
+                set(CaptureRequest.CONTROL_AE_PRIORITY_MODE, CameraMetadata.CONTROL_AE_PRIORITY_MODE_SENSOR_EXPOSURE_TIME_PRIORITY)
+                set(CaptureRequest.SENSOR_EXPOSURE_TIME, safeOisNs)
+            }
             if (customEvSteps != null) {
                 set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, customEvSteps)
                 set(CaptureRequest.CONTROL_AWB_LOCK, true)

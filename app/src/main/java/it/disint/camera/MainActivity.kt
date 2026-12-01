@@ -1,6 +1,8 @@
 package it.disint.camera
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -20,6 +22,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.*
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
@@ -29,6 +32,7 @@ import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 class MainActivity : AppCompatActivity(), SensorEventListener {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -53,6 +57,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private lateinit var cameraController: CameraController
     private lateinit var sensorManager: SensorManager
     private var accelSensor: Sensor? = null
+    private var gyroSensor: Sensor? = null
     private val sceneAnalyzer = SceneAnalyzer()
 
     private var isAutoBestMode: Boolean = true
@@ -83,6 +88,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
         accelSensor = sensorManager.getDefaultSensor(Sensor.TYPE_GRAVITY)
             ?: sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+        gyroSensor = sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -144,17 +150,34 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         listOf(timerBtn, gridBtn, warmthBtn, detailBtn, aebBtn).forEach { topBar.addView(it) }
         root.addView(topBar)
 
-        // Barra telemetria sensore live
+        // Barra telemetria sensore live + pulsante diagnostica hardware ℹ HW
+        val telemetryRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.parseColor("#090E18"))
+            setPadding(dp(8), dp(3), dp(8), dp(3))
+        }
         telemetryText = TextView(this).apply {
             text = "Disint Camera Pro · Inizializzazione sensore…"
-            gravity = Gravity.CENTER
-            textSize = 11.5f
+            gravity = Gravity.CENTER_VERTICAL
+            textSize = 11f
+            maxLines = 1
             typeface = Typeface.MONOSPACE
             setTextColor(Color.parseColor("#94A3B8"))
-            setBackgroundColor(Color.parseColor("#090E18"))
-            setPadding(dp(8), dp(4), dp(8), dp(4))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
-        root.addView(telemetryText)
+        val hwBtn = TextView(this).apply {
+            text = "ℹ HW"
+            textSize = 10.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#38BDF8"))
+            background = pillBg("#0F2138", "#38BDF8", 12)
+            setPadding(dp(8), dp(3), dp(8), dp(3))
+            setOnClickListener { showHardwareDiagnostics() }
+        }
+        telemetryRow.addView(telemetryText)
+        telemetryRow.addView(hwBtn)
+        root.addView(telemetryRow)
 
         // 2. MIRINO 4:3 + OVERLAY PRO (Livella, Griglia, Istogramma live, Tap-to-Focus)
         val screenW = resources.displayMetrics.widthPixels
@@ -640,6 +663,13 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     }
 
     override fun onSensorChanged(event: SensorEvent) {
+        if (event.sensor.type == Sensor.TYPE_GYROSCOPE) {
+            val gx = event.values[0]
+            val gy = event.values[1]
+            val gz = event.values[2]
+            cameraController.currentGyroRadSec = sqrt(gx * gx + gy * gy + gz * gz)
+            return
+        }
         val ax = event.values[0]
         val ay = event.values[1]
         val az = event.values[2]
@@ -674,7 +704,35 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     override fun onResume() {
         super.onResume()
         accelSensor?.let { sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_UI) }
+        gyroSensor?.let { sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME) }
         startCameraIfReady()
+    }
+
+    private fun showHardwareDiagnostics() {
+        val report = cameraController.buildHardwareDiagnosticsReport()
+        val cb = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cb.setPrimaryClip(ClipData.newPlainText("DisintCameraHW", report))
+        Toast.makeText(this, "Report hardware S23 Ultra copiato negli appunti!", Toast.LENGTH_SHORT).show()
+
+        val tv = TextView(this).apply {
+            text = report
+            textSize = 11f
+            typeface = Typeface.MONOSPACE
+            setTextColor(Color.parseColor("#E2E8F0"))
+            setBackgroundColor(Color.parseColor("#0B111E"))
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            setTextIsSelectable(true)
+        }
+        val scroll = ScrollView(this).apply { addView(tv) }
+        AlertDialog.Builder(this)
+            .setTitle("Diagnostica Camera2 (Copiato ✓)")
+            .setView(scroll)
+            .setPositiveButton("Copia di nuovo") { _, _ ->
+                cb.setPrimaryClip(ClipData.newPlainText("DisintCameraHW", report))
+                Toast.makeText(this, "Copiato!", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Chiudi", null)
+            .show()
     }
 
     override fun onPause() {
