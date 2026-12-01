@@ -12,6 +12,7 @@ class ProOverlayView(context: Context) : View(context) {
     var showHistogram: Boolean = true
     var showBestShotCoach: Boolean = true
     var colorProfilePreview: Int = 0 // 0=Neutro, 1=Tramonto, 2=Caldo+, 3=Mare, 4=Montagna
+    var isTripodActive: Boolean = false
 
     private val warmthOverlayPaint = Paint()
 
@@ -313,6 +314,26 @@ class ProOverlayView(context: Context) : View(context) {
             canvas.drawCircle(focusX, focusY, 5f, focusPaint)
             val secLeft = ((focusUntilMs - nowMs + 999L) / 1000L).toInt().coerceAtLeast(1)
             canvas.drawText("AF LOCK ${secLeft}s", focusX, focusY + r + 30f, focusLabelPaint)
+        }
+
+        // 6. Badge Auto-Treppiede col giroscopio (tempi lunghi a ISO 50-100!)
+        if (isTripodActive) {
+            val label = "🔭 TREPPIEDE · ISO 50–100"
+            val tw = focusLabelPaint.measureText(label)
+            val padX = 24f
+            val boxH = 44f
+            val cx = w / 2f
+            val cy = h - 42f
+            val rect = RectF(cx - tw / 2f - padX, cy - boxH / 2f, cx + tw / 2f + padX, cy + boxH / 2f)
+            coachBgPaint.color = Color.argb(195, 6, 46, 32)
+            canvas.drawRoundRect(rect, 22f, 22f, coachBgPaint)
+            coachBgPaint.color = Color.argb(185, 8, 13, 24)
+            coachStrokePaint.color = Color.parseColor("#34D399")
+            canvas.drawRoundRect(rect, 22f, 22f, coachStrokePaint)
+            val oldColor = focusLabelPaint.color
+            focusLabelPaint.color = Color.parseColor("#A7F3D0")
+            canvas.drawText(label, cx, cy + 8f, focusLabelPaint)
+            focusLabelPaint.color = oldColor
         }
     }
 }

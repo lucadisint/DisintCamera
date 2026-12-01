@@ -16,6 +16,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.TextureView
 import android.view.View
@@ -688,7 +689,13 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             val gx = event.values[0]
             val gy = event.values[1]
             val gz = event.values[2]
-            cameraController.currentGyroRadSec = sqrt(gx * gx + gy * gy + gz * gz)
+            val wasTripod = cameraController.isTripodMode
+            cameraController.updateGyroSample(sqrt(gx * gx + gy * gy + gz * gz))
+            val nowTripod = cameraController.isTripodMode
+            if (nowTripod != wasTripod) {
+                overlayView.isTripodActive = nowTripod
+                overlayView.invalidate()
+            }
             return
         }
         val ax = event.values[0]
@@ -771,6 +778,56 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        when (keyCode) {
+            // Scatto istantaneo con click S Pen (Air Actions CAMERA / VOLUME_DOWN), tasti Volume o telecomando Bluetooth!
+            KeyEvent.KEYCODE_VOLUME_UP,
+            KeyEvent.KEYCODE_VOLUME_DOWN,
+            KeyEvent.KEYCODE_CAMERA,
+            KeyEvent.KEYCODE_HEADSETHOOK,
+            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
+            KeyEvent.KEYCODE_ENTER -> {
+                if (event?.repeatCount == 0 && !isShooting) {
+                    overlayView.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                    triggerCapture()
+                }
+                return true
+            }
+            // Doppio click / gesto S Pen mappato su PAGE_UP: cicla gli zoom (0.6x -> 1x -> 3x -> 10x)
+            KeyEvent.KEYCODE_PAGE_UP,
+            KeyEvent.KEYCODE_PAGE_DOWN -> {
+                if (event?.repeatCount == 0 && !isShooting) {
+                    val stops = cameraController.getAvailableZoomStops()
+                    if (stops.size > 1) {
+                        val curIdx = stops.indexOfFirst { kotlin.math.abs(it - cameraController.currentZoom) < 0.15f }
+                            .takeIf { it >= 0 } ?: 0
+                        val nextIdx = (curIdx + 1) % stops.size
+                        overlayView.clearFocusRing()
+                        cameraController.selectZoom(stops[nextIdx])
+                        refreshZoomRow()
+                        val lbl = if (stops[nextIdx] < 1f) String.format(Locale.US, "%.1f×", stops[nextIdx]) else "${stops[nextIdx].toInt()}×"
+                        showBanner("🖊 Zoom S Pen: $lbl", autoHideMs = 1500L)
+                    }
+                }
+                return true
+            }
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
+        return when (keyCode) {
+            KeyEvent.KEYCODE_VOLUME_UP,
+            KeyEvent.KEYCODE_VOLUME_DOWN,
+            KeyEvent.KEYCODE_CAMERA,
+            KeyEvent.KEYCODE_HEADSETHOOK,
+            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
+            KeyEvent.KEYCODE_PAGE_UP,
+            KeyEvent.KEYCODE_PAGE_DOWN -> true
+            else -> super.onKeyUp(keyCode, event)
+        }
+    }
 
     override fun onDestroy() {
         super.onDestroy()

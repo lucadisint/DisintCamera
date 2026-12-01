@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<remote-actions version="1.0">
+    <action
+        id="shutter_capture"
+        label="@string/spen_shutter"
+        priority="1"
+        trigger_key="CAMERA" />
+    <action
+        id="cycle_zoom"
+        label="@string/spen_zoom"
+        priority="2"
+        trigger_key="PAGE_UP" />
+</remote-actions>

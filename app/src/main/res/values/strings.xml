@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Disint Camera</string>
+    <string name="spen_shutter">Scatta foto</string>
+    <string name="spen_zoom">Cambia lente / zoom</string>
 </resources>
