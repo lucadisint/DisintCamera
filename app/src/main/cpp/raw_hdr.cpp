@@ -844,7 +844,7 @@ Java_it_disint_camera_RawHdrNative_processRawToBitmap(
 
     std::vector<float> srgb(nPix * 3);
     std::vector<float> srgbY(nPix);
-    float shadowBoostMax = 1.0f + hdrStrength * 1.45f; // fino a +1.3 EV nelle ombre pulite!
+    float shadowBoostMax = 1.0f + hdrStrength * 1.15f; // ombre aperte ma profonde e ricche (niente velo grigio!)
 
     rawParallelFor(h, [&](int ys, int ye) {
         for (int y = ys; y < ye; ++y) {
@@ -862,7 +862,7 @@ Java_it_disint_camera_RawHdrNative_processRawToBitmap(
                 float g = linRgb[i3 + 1] * localGain;
                 float b = linRgb[i3 + 2] * localGain;
 
-                // Roll-off filmico morbido lineare delle alte luci (preserva i colori del tramonto!)
+                // Roll-off filmico morbido lineare + compensazione saturazione anti-sbiadimento HDR!
                 float lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
                 if (lum > 1e-5f) {
                     float mappedLum = (lum * (1.0f + lum / 10.0f)) / (1.0f + lum * 0.85f);
@@ -870,6 +870,11 @@ Java_it_disint_camera_RawHdrNative_processRawToBitmap(
                     r *= scale;
                     g *= scale;
                     b *= scale;
+                    // Compensa la desaturazione percettiva dovuta alla compressione dinamica HDR (+16% chroma lineare)
+                    float satComp = 1.16f;
+                    r = std::max(0.0f, mappedLum + (r - mappedLum) * satComp);
+                    g = std::max(0.0f, mappedLum + (g - mappedLum) * satComp);
+                    b = std::max(0.0f, mappedLum + (b - mappedLum) * satComp);
                 }
 
                 float sr = linearToSrgb(r);

@@ -135,25 +135,25 @@ inline void applyProPhotoGrade(
     g = clampf(g, 0.0f, 1.0f);
     b = clampf(b, 0.0f, 1.0f);
 
-    // 5. Vibrance Selettiva (esalta i colori spenti, protegge quelli già saturi!)
+    // 5. Saturazione naturale + Vibrance Selettiva (colori vivi e ricchi senza mai bruciare i canali saturi!)
     float maxC = std::max(r, std::max(g, b));
     float minC = std::min(r, std::min(g, b));
     float curSat = (maxC > 1e-4f) ? ((maxC - minC) / maxC) : 0.0f;
-    float vibBase = (profile == 1 || profile == 2 || profile == 3) ? 0.21f
-                  : (profile == 4) ? 0.18f
-                  : 0.09f;
-    float vibGain = 1.0f + vibBase * (1.0f - curSat) * (1.0f - curSat);
+    float baseSat = (profile == 0) ? 1.11f : 1.15f;
+    float vibBase = (profile == 1 || profile == 2 || profile == 3) ? 0.30f
+                  : (profile == 4) ? 0.26f
+                  : 0.20f;
+    float vibGain = baseSat + vibBase * (1.0f - curSat) * (1.0f - curSat);
     float y2 = 0.299f * r + 0.587f * g + 0.114f * b;
     r = clampf(y2 + (r - y2) * vibGain, 0.0f, 1.0f);
     g = clampf(y2 + (g - y2) * vibGain, 0.0f, 1.0f);
     b = clampf(y2 + (b - y2) * vibGain, 0.0f, 1.0f);
 
-    // 6. Neri puliti + S-curve fotografica morbida (toglie il velo grigio senza schiacciare le ombre)
-    float sCurveWeight = (profile == 0) ? 0.10f : 0.16f;
+    // 6. Neri profondi e puliti + S-curve fotografica 3D (elimina ogni velo opaco/sbiadito!)
+    float sCurveWeight = (profile == 0) ? 0.20f : 0.26f;
     auto cleanTone = [sCurveWeight](float v) -> float {
         v = clampf(v, 0.0f, 1.0f);
-        // Micro-ancoraggio neri puliti (rimuove velo opaco sotto 0.06 mantenendo continuità C1)
-        float blackClean = (v < 0.12f) ? (v * (0.90f + 0.10f * (v / 0.12f))) : v;
+        float blackClean = (v < 0.14f) ? (v * (0.84f + 0.16f * (v / 0.14f))) : v;
         float s = blackClean * blackClean * (3.0f - 2.0f * blackClean);
         return clampf(blackClean * (1.0f - sCurveWeight) + s * sCurveWeight, 0.0f, 1.0f);
     };

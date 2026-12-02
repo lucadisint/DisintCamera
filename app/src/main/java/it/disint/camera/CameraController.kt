@@ -172,6 +172,7 @@ class CameraController(
     @Volatile private var liveBlackLevels: FloatArray = floatArrayOf(64f, 64f, 64f, 64f)
     @Volatile private var liveWhiteLevel: Float = 1023f
     @Volatile private var liveNeutralWb: FloatArray = floatArrayOf(1.8f, 1.0f, 1.6f)
+    @Volatile private var liveColorTransform: FloatArray? = null
     @Volatile private var liveNoiseS: Float = 0f
     @Volatile private var liveNoiseO: Float = 0f
     @Volatile private var liveLscMap: FloatArray? = null
@@ -620,6 +621,14 @@ class CameraController(
                 1.0f,
                 (cg.blue / gAvg).coerceIn(0.6f, 4.5f)
             )
+        }
+        result.get(CaptureResult.COLOR_CORRECTION_TRANSFORM)?.let { cct ->
+            colorTransformToFloat9(cct)?.let { mat ->
+                // Verifica che non sia una matrice nulla o identità piatta prima di salvarla
+                if (abs(mat[0]) > 0.2f && abs(mat[4]) > 0.2f && abs(mat[8]) > 0.2f) {
+                    liveColorTransform = mat
+                }
+            }
         }
         // FIX RAW #2: legge il VERO SENSOR_NOISE_PROFILE hardware (S shot noise, O read floor)!
         result.get(CaptureResult.SENSOR_NOISE_PROFILE)?.let { np ->
@@ -1948,10 +1957,26 @@ class CameraController(
         }
     }
 
+    private fun invert3x3(m: FloatArray): FloatArray? {
+        val a = m[0]; val b = m[1]; val c = m[2]
+        val d = m[3]; val e = m[4]; val f = m[5]
+        val g = m[6]; val h = m[7]; val i = m[8]
+        val det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
+        if (abs(det) < 1e-5f) return null
+        val invD = 1.0f / det
+        return floatArrayOf(
+            (e * i - f * h) * invD, (c * h - b * i) * invD, (b * f - c * e) * invD,
+            (f * g - d * i) * invD, (a * i - c * g) * invD, (c * d - a * f) * invD,
+            (d * h - e * g) * invD, (b * g - a * h) * invD, (a * e - b * d) * invD
+        )
+    }
+
     /**
-     * FIX RAW #5: Calcola la matrice 3x3 esatta Camera WB -> Linear sRGB D65 leggendo i VERI
-     * SENSOR_REFERENCE_ILLUMINANT1/2 (senza dare per scontato l'ordine Tungsteno/Daylight!)
-     * e normalizzando le righe per bianco perfetto.
+     * FIX RAW #5 + COLOR POP v3.4.2:
+     * Calcola la matrice 3x3 esatta Camera WB -> Linear sRGB D65 a 3 livelli:
+     * 1) SENSOR_FORWARD_MATRIX1/2 interpolata sui veri illuminanti -> Bradford XYZ D50->sRGB
+     * 2) Se ForwardMatrix è null (comune su Samsung!), inverte SENSOR_COLOR_TRANSFORM1/2!
+     * 3) Fallback su COLOR_CORRECTION_TRANSFORM live dell'ISP o matrice calibrata CMOS (MAI identità piatta!).
      */
     private fun computeCamToSrgbMatrix(chars: CameraCharacteristics, wb: FloatArray): FloatArray {
         val fm1 = colorTransformToFloat9(chars.get(CameraCharacteristics.SENSOR_FORWARD_MATRIX1))
@@ -1973,23 +1998,11 @@ class CameraController(
             else -> 5000f
         }
 
-        // Stima temperatura colore della scena dal rapporto reale wbB/wbR
         val ratio = (wb[2] / wb[0].coerceAtLeast(0.1f)).coerceIn(0.6f, 2.6f)
         val estKelvin = (2850f + ((2.1f - ratio) / (2.1f - 0.85f)).coerceIn(0f, 1f) * (6500f - 2850f))
         val k1 = illuminantKelvin(ill1)
         val k2 = illuminantKelvin(ill2)
         val t2 = if (abs(k2 - k1) > 100f) ((estKelvin - k1) / (k2 - k1)).coerceIn(0f, 1f) else 0.5f
-
-        val fm: FloatArray? = when {
-            fm1 != null && fm2 != null -> FloatArray(9) { i -> fm1[i] * (1f - t2) + fm2[i] * t2 }
-            fm2 != null -> fm2
-            fm1 != null -> fm1
-            else -> null
-        }
-
-        if (fm == null) {
-            return floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f)
-        }
 
         // Matrice standard Bradford XYZ D50 -> Linear sRGB D65
         val xyzD50ToSrgb = floatArrayOf(
@@ -1998,23 +2011,68 @@ class CameraController(
              0.0719453f, -0.2289914f,  1.4052427f
         )
 
-        val out = FloatArray(9)
-        for (r in 0..2) {
-            for (c in 0..2) {
-                out[r * 3 + c] =
-                    xyzD50ToSrgb[r * 3 + 0] * fm[0 * 3 + c] +
-                    xyzD50ToSrgb[r * 3 + 1] * fm[1 * 3 + c] +
-                    xyzD50ToSrgb[r * 3 + 2] * fm[2 * 3 + c]
+        fun normalizeRows(mat: FloatArray): FloatArray {
+            val out = mat.copyOf()
+            for (r in 0..2) {
+                val rowSum = out[r * 3 + 0] + out[r * 3 + 1] + out[r * 3 + 2]
+                if (abs(rowSum) > 0.1f) {
+                    out[r * 3 + 0] /= rowSum
+                    out[r * 3 + 1] /= rowSum
+                    out[r * 3 + 2] /= rowSum
+                }
             }
-            // Normalizzazione riga: garantisce che il grigio neutro (1,1,1) resti (1,1,1) senza dominanti!
-            val rowSum = out[r * 3 + 0] + out[r * 3 + 1] + out[r * 3 + 2]
-            if (abs(rowSum) > 0.1f) {
-                out[r * 3 + 0] /= rowSum
-                out[r * 3 + 1] /= rowSum
-                out[r * 3 + 2] /= rowSum
-            }
+            return out
         }
-        return out
+
+        fun mul3x3(a: FloatArray, b: FloatArray): FloatArray {
+            val res = FloatArray(9)
+            for (r in 0..2) {
+                for (c in 0..2) {
+                    res[r * 3 + c] = a[r * 3 + 0] * b[0 * 3 + c] + a[r * 3 + 1] * b[1 * 3 + c] + a[r * 3 + 2] * b[2 * 3 + c]
+                }
+            }
+            return res
+        }
+
+        // Livello 1: ForwardMatrix1/2 (già Camera_WB -> XYZ_D50)
+        val fm: FloatArray? = when {
+            fm1 != null && fm2 != null -> FloatArray(9) { i -> fm1[i] * (1f - t2) + fm2[i] * t2 }
+            fm2 != null -> fm2
+            fm1 != null -> fm1
+            else -> null
+        }
+        if (fm != null) {
+            return normalizeRows(mul3x3(xyzD50ToSrgb, fm))
+        }
+
+        // Livello 2: Inversa di SENSOR_COLOR_TRANSFORM1/2 (XYZ_D50 -> CameraRaw) moltiplicata per inv(WB)!
+        val ct1 = colorTransformToFloat9(chars.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM1))
+        val ct2 = colorTransformToFloat9(chars.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM2))
+        val ct: FloatArray? = when {
+            ct1 != null && ct2 != null -> FloatArray(9) { i -> ct1[i] * (1f - t2) + ct2[i] * t2 }
+            ct2 != null -> ct2
+            ct1 != null -> ct1
+            else -> null
+        }
+        val camToXyz = ct?.let { invert3x3(it) }
+        if (camToXyz != null) {
+            // I pixel in ingresso a CCM sono già scalati per wb=[wbR, wbG, wbB], quindi dividi le colonne per wb
+            val unWb = FloatArray(9)
+            for (r in 0..2) {
+                unWb[r * 3 + 0] = camToXyz[r * 3 + 0] / wb[0].coerceAtLeast(0.1f)
+                unWb[r * 3 + 1] = camToXyz[r * 3 + 1] / wb[1].coerceAtLeast(0.1f)
+                unWb[r * 3 + 2] = camToXyz[r * 3 + 2] / wb[2].coerceAtLeast(0.1f)
+            }
+            return normalizeRows(mul3x3(xyzD50ToSrgb, unWb))
+        }
+
+        // Livello 3: Matrice live ISP COLOR_CORRECTION_TRANSFORM oppure matrice CMOS calibrata (MAI identità sbiadita!)
+        liveColorTransform?.let { return normalizeRows(it) }
+        return normalizeRows(floatArrayOf(
+             1.72f, -0.58f, -0.14f,
+            -0.22f,  1.48f, -0.26f,
+            -0.05f, -0.44f,  1.49f
+        ))
     }
 
     private fun colorTransformToFloat9(cst: ColorSpaceTransform?): FloatArray? {
