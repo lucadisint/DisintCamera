@@ -12,6 +12,9 @@ object HdrNative {
     const val MODE_NIGHT_STACK = 1
     const val MODE_PRO_SINGLE = 2
     const val MODE_SYNTHETIC_HDR = 3
+    const val MODE_ND_SILK_WATER = 4
+    const val MODE_ND_LIGHT_TRAILS = 5
+    const val MODE_FOCUS_STACK = 6
 
     external fun createSession(width: Int, height: Int): Long
     external fun addYuvFrame(
@@ -43,6 +46,8 @@ object HdrNative {
 
     external fun getFrameMeanLums(sessionPtr: Long): IntArray
     external fun exportFrameToBitmap(sessionPtr: Long, frameIndex: Int, outBitmap: Bitmap): Boolean
+
+    external fun sharpenStoryBitmap(inOutBitmap: Bitmap, amount: Float): Boolean
 
     external fun releaseSession(sessionPtr: Long)
 }

@@ -1,14 +1,18 @@
 package it.disint.camera
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.content.ContentValues
 import android.content.Context
+import android.content.pm.PackageManager
 import android.graphics.*
 import android.hardware.camera2.*
 import android.hardware.camera2.params.ColorSpaceTransform
 import android.hardware.camera2.params.ExtensionSessionConfiguration
 import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.camera2.params.OutputConfiguration
+import android.location.Location
+import android.location.LocationManager
 import android.media.Image
 import android.media.ImageReader
 import android.net.Uri
@@ -22,6 +26,7 @@ import android.util.Size
 import android.view.Surface
 import android.view.TextureView
 import androidx.annotation.RequiresApi
+import androidx.core.content.ContextCompat
 import androidx.exifinterface.media.ExifInterface
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -42,6 +47,9 @@ enum class CaptureMode(val label: String, val desc: String) {
     HDR5("HDR 5", "RAW 12-bit 8× HDR+ Estremo (ISO max 640)"),
     NIGHT("NOTTE", "RAW 12-bit 8× Notte Lineare (ISO max 800)"),
     MOON("LUNA", "Luna nitida + Città illuminata (2 esposizioni)"),
+    ND_FILTER("ND", "ND Digitale: Acqua Seta di giorno / Scie luminose di notte"),
+    ASTRO("STELLE", "Stelle / Via Lattea: 6× RAW 4s allineati sulle stelle"),
+    FOCUS_STACK("FOCUS", "Focus Stacking: 7 piani a fuoco dal primo piano all'infinito"),
     PRO("PRO", "Samsung Auto AI / JPG 100% (0.6×–10×)")
 }
 
@@ -121,6 +129,7 @@ class CameraController(
     @Volatile var currentZoom: Float = 1.0f
     @Volatile var evBias: Float = 0.0f
     @Volatile var aeLocked: Boolean = false
+    @Volatile var geotagEnabled: Boolean = true
     @Volatile var currentGyroRadSec: Float = 0f
     // Auto-Treppiede col giroscopio: rileva stabilità continua (<0.015 rad/s per 1.5s) e sblocca tempi lunghi a ISO 50-100!
     @Volatile var isTripodMode: Boolean = false
@@ -766,7 +775,7 @@ class CameraController(
         val isNativeRawLens = isUltraWideActive || isMain1x
 
         try {
-            // MODALITÀ DEDICATA 🌙 LUNA: Doppia esposizione reale (Città Notte + 3 micro-esposizioni Luna a ISO 100!)
+            // MODALITÀ DEDICATE CREATIVE PRO v3.3:
             if (mode == CaptureMode.MOON) {
                 return@withContext captureMoonOverCity(
                     device = device,
@@ -774,6 +783,37 @@ class CameraController(
                     colorProfile = colorProfile,
                     timerSeconds = timerSeconds,
                     deviceOrientationDeg = deviceOrientationDeg,
+                    jpegRotation = jpegRotation,
+                    t0 = t0,
+                    onStep = onStep
+                )
+            }
+            if (mode == CaptureMode.ND_FILTER) {
+                return@withContext captureNdDigital(
+                    device = device,
+                    detailStrength = detailStrength,
+                    colorProfile = colorProfile,
+                    jpegRotation = jpegRotation,
+                    t0 = t0,
+                    onStep = onStep
+                )
+            }
+            if (mode == CaptureMode.ASTRO) {
+                return@withContext captureAstroMilkyWay(
+                    device = device,
+                    detailStrength = detailStrength,
+                    colorProfile = colorProfile,
+                    deviceOrientationDeg = deviceOrientationDeg,
+                    saveDng = saveDng,
+                    t0 = t0,
+                    onStep = onStep
+                )
+            }
+            if (mode == CaptureMode.FOCUS_STACK) {
+                return@withContext captureFocusStack(
+                    device = device,
+                    detailStrength = detailStrength,
+                    colorProfile = colorProfile,
                     jpegRotation = jpegRotation,
                     t0 = t0,
                     onStep = onStep
@@ -828,6 +868,399 @@ class CameraController(
         } finally {
             isCapturing = false
             updatePreviewRequest()
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun getLastKnownLocationSafe(): Location? {
+        if (!geotagEnabled) return null
+        val fine = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        val coarse = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        if (!fine && !coarse) return null
+        return try {
+            val lm = context.getSystemService(Context.LOCATION_SERVICE) as LocationManager
+            val providers = lm.getProviders(true)
+            var best: Location? = null
+            for (p in providers) {
+                val loc = try { lm.getLastKnownLocation(p) } catch (_: Exception) { null } ?: continue
+                if (best == null || loc.time > best.time) best = loc
+            }
+            best
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * MODALITÀ 🌊 ND DIGITALE:
+     * - DI GIORNO: 14 scatti in sequenza fusi in luce lineare C++ -> effetto Acqua Seta / nuvole fluide!
+     * - DI NOTTE:  14 scatti lunghi a ISO 100 fusi con picco scie luminose + base pulita -> scie fari auto!
+     */
+    private fun captureNdDigital(
+        device: CameraDevice,
+        detailStrength: Float,
+        colorProfile: Int,
+        jpegRotation: Int,
+        t0: Long,
+        onStep: (String) -> Unit
+    ): SavedPhotoResult {
+        val session = captureSession ?: throw IllegalStateException("Sessione non pronta")
+        val jr = jpegReader ?: throw IllegalStateException("JPEG reader non pronto")
+        val sceneProduct = lastExposureNs.toDouble() * lastIso.toDouble() * (lastPostRawBoost / 100.0)
+        val isNightTrails = sceneProduct >= 6_000_000_000.0
+
+        val frameCount = 14
+        val targetIso = if (isNightTrails) 100.coerceIn(isoRange.lower, isoRange.upper) else isoRange.lower.coerceAtLeast(50)
+        val targetExpNs = if (isNightTrails) {
+            330_000_000L.coerceIn(expTimeRange.lower, expTimeRange.upper) // 1/3s × 14 ≈ 5s di scie luminose!
+        } else {
+            (sceneProduct / targetIso).toLong().coerceIn(expTimeRange.lower, minOf(expTimeRange.upper, 65_000_000L))
+        }
+        val interDelayMs = if (isNightTrails) 20L else 110L // Di giorno distanzia i frame (~2.5s totali) per acqua seta!
+        val modeTag = if (isNightTrails) "Scie Luminose" else "Acqua Seta"
+
+        var hdrPtr = 0L
+        var added = 0
+        var outW = 0
+        var outH = 0
+        val lockedFocusDist = lastFocusDistance
+
+        try {
+            try { session.stopRepeating() } catch (_: Exception) {}
+            Thread.sleep(25L)
+
+            for (k in 0 until frameCount) {
+                onStep("🌊 ND $modeTag ${k + 1}/$frameCount (${formatShutter(targetExpNs)} · ISO $targetIso)…")
+                val req = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                    addTarget(jr.surface)
+                    set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                    set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+                    set(CaptureRequest.SENSOR_EXPOSURE_TIME, targetExpNs)
+                    set(CaptureRequest.SENSOR_SENSITIVITY, targetIso)
+                    set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+                    set(CaptureRequest.CONTROL_AWB_LOCK, true)
+                    if (supportsManualFocus && lockedFocusDist >= 0f) {
+                        set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+                        set(CaptureRequest.LENS_FOCUS_DISTANCE, lockedFocusDist)
+                    } else {
+                        set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
+                        set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) set(CaptureRequest.CONTROL_ENABLE_ZSL, false)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) set(CaptureRequest.CONTROL_ZOOM_RATIO, hardwareZoomRatio())
+                    if (supportsOis) set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
+                    set(CaptureRequest.JPEG_QUALITY, 98.toByte())
+                    set(CaptureRequest.JPEG_ORIENTATION, jpegRotation)
+                }.build()
+
+                pendingJpegBytes = null
+                val latch = CountDownLatch(1)
+                jpegLatch = latch
+                session.capture(req, null, bgHandler)
+                latch.await(4500, TimeUnit.MILLISECONDS)
+                jpegLatch = null
+
+                val bytes = pendingJpegBytes ?: continue
+                val bmp = decodeUprightBitmap(bytes) ?: continue
+                if (hdrPtr == 0L) {
+                    outW = bmp.width
+                    outH = bmp.height
+                    hdrPtr = HdrNative.createSession(outW, outH)
+                }
+                if (bmp.width == outW && bmp.height == outH) {
+                    if (HdrNative.addBitmapFrame(hdrPtr, bmp)) added++
+                }
+                bmp.recycle()
+                if (k < frameCount - 1 && interDelayMs > 0L) Thread.sleep(interDelayMs)
+            }
+
+            if (hdrPtr == 0L || added == 0) throw IllegalStateException("Nessun frame ND catturato")
+
+            onStep("🌊 Fusione ND $modeTag in luce lineare C++ ($added frame)…")
+            val outBmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+            val nativeMode = if (isNightTrails) HdrNative.MODE_ND_LIGHT_TRAILS else HdrNative.MODE_ND_SILK_WATER
+            val ok = HdrNative.processToBitmap(hdrPtr, nativeMode, detailStrength, colorProfile, targetIso, outBmp)
+            if (!ok) {
+                outBmp.recycle()
+                throw IllegalStateException("Errore fusione ND C++")
+            }
+
+            onStep("Salvataggio JPG 100% in Galleria…")
+            val totalExpNs = targetExpNs * added
+            val focal35 = when {
+                isUltraWideActive -> "14"
+                currentZoom >= 8f -> "240"
+                currentZoom >= 2.5f -> "70"
+                else -> "23"
+            }
+            val chars = characteristics
+            val fl = chars?.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull()?.toString()
+            val ap = chars?.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)?.firstOrNull()?.toString()
+            val uri = saveBitmapJpegMaxQuality(outBmp, CaptureMode.ND_FILTER, totalExpNs, targetIso, ShotExif(targetIso, totalExpNs, ap, fl, focal35))
+            val thumb = Bitmap.createScaledBitmap(outBmp, 160, (160f * outBmp.height / outBmp.width).toInt().coerceAtLeast(120), true)
+            outBmp.recycle()
+
+            val elapsed = (System.currentTimeMillis() - t0) / 1000.0
+            val summary = String.format(Locale.ITALY, "✓ 🌊 ND %s (%d frame · eq. %s · ISO %d) %.1fs", modeTag, added, formatShutter(totalExpNs), targetIso, elapsed)
+            return SavedPhotoResult(uri, thumb, summary)
+        } finally {
+            if (hdrPtr != 0L) HdrNative.releaseSession(hdrPtr)
+        }
+    }
+
+    /**
+     * MODALITÀ 🌌 STELLE / VIA LATTEA:
+     * 6 scatti RAW 12-bit da 4.0s (fuoco bloccato a infinito 0.0 diottrie) allineati sui centroidi
+     * delle stelle in C++ + Sigma-Clipping anti-satelliti + neutralizzazione cielo + Asinh Astro Stretch!
+     */
+    private fun captureAstroMilkyWay(
+        device: CameraDevice,
+        detailStrength: Float,
+        colorProfile: Int,
+        deviceOrientationDeg: Int,
+        saveDng: Boolean,
+        t0: Long,
+        onStep: (String) -> Unit
+    ): SavedPhotoResult {
+        if (!rawSurfaceBound || !supportsManualSensor) {
+            throw IllegalStateException("Modalità Stelle richiede lente 1× o 0.6× con RAW 12-bit")
+        }
+        val session = captureSession ?: throw IllegalStateException("Sessione non pronta")
+        val rr = rawReader ?: throw IllegalStateException("RAW reader non pronto")
+        val chars = characteristics ?: throw IllegalStateException("Caratteristiche non pronte")
+
+        val frameCount = 6
+        val targetExpNs = 4_000_000_000L.coerceIn(expTimeRange.lower, expTimeRange.upper) // 4.0s per frame (24s totali!)
+        val targetIso = (if (targetExpNs < 2_000_000_000L) 1600 else 800).coerceIn(isoRange.lower, isoRange.upper)
+
+        val sessionPtr = RawHdrNative.createRawSession(rawSize.width, rawSize.height, cfaPattern)
+        synchronized(pendingRawImages) {
+            pendingRawImages.forEach { try { it.image.close() } catch (_: Exception) {} }
+            pendingRawImages.clear()
+            rawExpectedFrames = frameCount
+            collectingRawBurst = true
+        }
+        synchronized(burstResultsByTs) { burstResultsByTs.clear() }
+
+        try {
+            try { session.stopRepeating() } catch (_: Exception) {}
+            Thread.sleep(30L)
+
+            val lensLabel = if (isUltraWideActive) "0.6×" else "1×"
+            // Scatta i 6 frame RAW uno dopo l'altro con aggiornamento live sullo schermo (evita stallo percepito su 24s!)
+            for (k in 0 until frameCount) {
+                onStep("🌌 Stelle $lensLabel ${k + 1}/$frameCount (${formatShutter(targetExpNs)} · ISO $targetIso · tieni immobile)…")
+                val oneImgLatch = CountDownLatch(1)
+                val oneResLatch = CountDownLatch(1)
+                rawBurstLatch = oneImgLatch
+
+                val req = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                    addTarget(rr.surface)
+                    set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                    set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+                    set(CaptureRequest.SENSOR_EXPOSURE_TIME, targetExpNs)
+                    set(CaptureRequest.SENSOR_SENSITIVITY, targetIso)
+                    set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_DAYLIGHT) // WB stabile per Via Lattea naturale
+                    set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON)
+                    set(CaptureRequest.HOT_PIXEL_MODE, CaptureRequest.HOT_PIXEL_MODE_HIGH_QUALITY)
+                    if (supportsManualFocus) {
+                        set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+                        set(CaptureRequest.LENS_FOCUS_DISTANCE, 0.0f) // FUOCO INFINITO REALE PER STELLE!
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) set(CaptureRequest.CONTROL_ENABLE_ZSL, false)
+                    if (supportsOis) set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF)
+                }.build()
+
+                session.capture(req, object : CameraCaptureSession.CaptureCallback() {
+                    override fun onCaptureCompleted(s: CameraCaptureSession, r: CaptureRequest, res: TotalCaptureResult) {
+                        val ts = res.get(CaptureResult.SENSOR_TIMESTAMP) ?: 0L
+                        synchronized(burstResultsByTs) { burstResultsByTs[ts] = res }
+                        updateRawMetadataFromResult(res)
+                        oneResLatch.countDown()
+                    }
+                }, bgHandler)
+
+                val waitMs = (targetExpNs / 1_000_000L) + 6000L
+                oneImgLatch.await(waitMs, TimeUnit.MILLISECONDS)
+                oneResLatch.await(1500, TimeUnit.MILLISECONDS)
+            }
+
+            val rotation = (sensorOrientation + deviceOrientationDeg) % 360
+            val (ingested, dngSaved) = ingestBufferedRawFrames(sessionPtr, chars, saveDng, CaptureMode.ASTRO, rotation, onStep)
+            if (ingested == 0) throw IllegalStateException("Nessun frame RAW astro ricevuto")
+
+            onStep("🌌 Allineamento stelle + Sigma-Clipping + Asinh Stretch C++ ($ingested frame)…")
+            val wb = liveNeutralWb.copyOf()
+            val ccm = computeCamToSrgbMatrix(chars, wb)
+            val rawBmp = Bitmap.createBitmap(rawSize.width, rawSize.height, Bitmap.Config.ARGB_8888)
+            val used = RawHdrNative.processRawAstroToBitmap(sessionPtr, wb, ccm, detailStrength, colorProfile, rawBmp)
+            if (used <= 0) {
+                rawBmp.recycle()
+                throw IllegalStateException("Errore sviluppo Astro C++")
+            }
+
+            val finalBmp = if (rotation != 0) {
+                val m = Matrix().apply { postRotate(rotation.toFloat()) }
+                val rot = Bitmap.createBitmap(rawBmp, 0, 0, rawBmp.width, rawBmp.height, m, true)
+                rawBmp.recycle()
+                rot
+            } else rawBmp
+
+            onStep("Salvataggio JPG 100% in Galleria…")
+            val totalExpNs = targetExpNs * ingested
+            val fl = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull()?.toString()
+            val ap = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)?.firstOrNull()?.toString()
+            val focal35 = if (isUltraWideActive) "14" else "23"
+            val uri = saveBitmapJpegMaxQuality(finalBmp, CaptureMode.ASTRO, totalExpNs, targetIso, ShotExif(targetIso, totalExpNs, ap, fl, focal35))
+            val thumb = Bitmap.createScaledBitmap(finalBmp, 160, (160f * finalBmp.height / finalBmp.width).toInt().coerceAtLeast(120), true)
+            finalBmp.recycle()
+
+            val elapsed = (System.currentTimeMillis() - t0) / 1000.0
+            val dngTag = if (dngSaved) " +DNG" else ""
+            val summary = String.format(Locale.ITALY, "✓ 🌌 STELLE %s%s (%d×%s · ISO %d) %.1fs", lensLabel, dngTag, ingested, formatShutter(targetExpNs), targetIso, elapsed)
+            return SavedPhotoResult(uri, thumb, summary)
+        } finally {
+            synchronized(pendingRawImages) {
+                collectingRawBurst = false
+                pendingRawImages.forEach { try { it.image.close() } catch (_: Exception) {} }
+                pendingRawImages.clear()
+            }
+            rawBurstLatch = null
+            RawHdrNative.releaseRawSession(sessionPtr)
+        }
+    }
+
+    /**
+     * MODALITÀ 🔍 FOCUS STACKING:
+     * Scatta 7 piani di fuoco dal primo piano all'infinito (esposizione e WB bloccati identici),
+     * compensa il focus-breathing (scala+shift) e fonde le zone più nitide in C++!
+     */
+    private fun captureFocusStack(
+        device: CameraDevice,
+        detailStrength: Float,
+        colorProfile: Int,
+        jpegRotation: Int,
+        t0: Long,
+        onStep: (String) -> Unit
+    ): SavedPhotoResult {
+        val session = captureSession ?: throw IllegalStateException("Sessione non pronta")
+        val jr = jpegReader ?: throw IllegalStateException("JPEG reader non pronto")
+        val chars = characteristics ?: throw IllegalStateException("Caratteristiche non pronte")
+        val minFocusDist = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
+        if (minFocusDist <= 0.05f) {
+            throw IllegalStateException("Questa lente ha fuoco fisso, usa 1× o 0.6× per Focus Stacking")
+        }
+
+        // 7 piani di fuoco in diottrie: dal primo piano (~28-40cm) fino all'infinito (0.0 diottrie)
+        val nearDiopter = minOf(minFocusDist * 0.45f, 3.6f)
+        val focusPlanes = floatArrayOf(
+            nearDiopter,
+            nearDiopter * 0.62f,
+            nearDiopter * 0.38f,
+            nearDiopter * 0.22f,
+            nearDiopter * 0.11f,
+            nearDiopter * 0.04f,
+            0.0f
+        )
+
+        // Esposizione e ISO identici su tutti i 7 piani (evita sbalzi di luminosità durante la fusione!)
+        val sceneProduct = lastExposureNs.toDouble() * lastIso.toDouble() * (lastPostRawBoost / 100.0)
+        val maxIsoCap = if (isTripodMode) 100 else 400
+        val maxExpNs = ((if (isTripodMode) 500L else 55L) * 1_000_000L).coerceAtMost(expTimeRange.upper)
+        var chosenIso = isoRange.lower.coerceAtLeast(50)
+        var chosenExpNs = (sceneProduct / chosenIso).toLong()
+        if (chosenExpNs > maxExpNs) {
+            chosenExpNs = maxExpNs
+            chosenIso = (sceneProduct / chosenExpNs).roundToInt().coerceIn(isoRange.lower, maxIsoCap)
+        }
+        chosenExpNs = chosenExpNs.coerceIn(expTimeRange.lower, maxExpNs)
+
+        var hdrPtr = 0L
+        var added = 0
+        var outW = 0
+        var outH = 0
+
+        try {
+            try { session.stopRepeating() } catch (_: Exception) {}
+            Thread.sleep(25L)
+
+            for ((idx, dist) in focusPlanes.withIndex()) {
+                val distLabel = if (dist <= 0.01f) "∞" else String.format(Locale.US, "%.1fm", 1.0f / dist)
+                onStep("🔍 Focus Stack ${idx + 1}/${focusPlanes.size} (piano $distLabel)…")
+
+                // Muove prima la lente sul piano di fuoco tramite una breve preview/dummy request e attende assestamento VCM (140ms)
+                previewBuilder?.let { pb ->
+                    pb.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+                    pb.set(CaptureRequest.LENS_FOCUS_DISTANCE, dist)
+                    try { session.capture(pb.build(), null, bgHandler) } catch (_: Exception) {}
+                }
+                Thread.sleep(140L)
+
+                val req = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                    addTarget(jr.surface)
+                    set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                    set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+                    set(CaptureRequest.SENSOR_EXPOSURE_TIME, chosenExpNs)
+                    set(CaptureRequest.SENSOR_SENSITIVITY, chosenIso)
+                    set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+                    set(CaptureRequest.CONTROL_AWB_LOCK, true)
+                    set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+                    set(CaptureRequest.LENS_FOCUS_DISTANCE, dist)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) set(CaptureRequest.CONTROL_ENABLE_ZSL, false)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) set(CaptureRequest.CONTROL_ZOOM_RATIO, hardwareZoomRatio())
+                    if (supportsOis) set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
+                    set(CaptureRequest.JPEG_QUALITY, 98.toByte())
+                    set(CaptureRequest.JPEG_ORIENTATION, jpegRotation)
+                }.build()
+
+                pendingJpegBytes = null
+                val latch = CountDownLatch(1)
+                jpegLatch = latch
+                session.capture(req, null, bgHandler)
+                latch.await(4500, TimeUnit.MILLISECONDS)
+                jpegLatch = null
+
+                val bytes = pendingJpegBytes ?: continue
+                val bmp = decodeUprightBitmap(bytes) ?: continue
+                if (hdrPtr == 0L) {
+                    outW = bmp.width
+                    outH = bmp.height
+                    hdrPtr = HdrNative.createSession(outW, outH)
+                }
+                if (bmp.width == outW && bmp.height == outH) {
+                    if (HdrNative.addBitmapFrame(hdrPtr, bmp)) added++
+                }
+                bmp.recycle()
+            }
+
+            if (hdrPtr == 0L || added == 0) throw IllegalStateException("Nessun piano di fuoco catturato")
+
+            onStep("🔍 Allineamento focus-breathing + fusione nitidezza C++ ($added piani)…")
+            val outBmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+            val ok = HdrNative.processToBitmap(hdrPtr, HdrNative.MODE_FOCUS_STACK, detailStrength, colorProfile, chosenIso, outBmp)
+            if (!ok) {
+                outBmp.recycle()
+                throw IllegalStateException("Errore fusione Focus Stack C++")
+            }
+
+            onStep("Salvataggio JPG 100% in Galleria…")
+            val focal35 = when {
+                isUltraWideActive -> "14"
+                currentZoom >= 8f -> "240"
+                currentZoom >= 2.5f -> "70"
+                else -> "23"
+            }
+            val fl = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull()?.toString()
+            val ap = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)?.firstOrNull()?.toString()
+            val uri = saveBitmapJpegMaxQuality(outBmp, CaptureMode.FOCUS_STACK, chosenExpNs, chosenIso, ShotExif(chosenIso, chosenExpNs, ap, fl, focal35))
+            val thumb = Bitmap.createScaledBitmap(outBmp, 160, (160f * outBmp.height / outBmp.width).toInt().coerceAtLeast(120), true)
+            outBmp.recycle()
+
+            val elapsed = (System.currentTimeMillis() - t0) / 1000.0
+            val summary = String.format(Locale.ITALY, "✓ 🔍 FOCUS STACK (%d piani · ISO %d · %s) %.1fs", added, chosenIso, formatShutter(chosenExpNs), elapsed)
+            return SavedPhotoResult(uri, thumb, summary)
+        } finally {
+            if (hdrPtr != 0L) HdrNative.releaseSession(hdrPtr)
         }
     }
 
@@ -1026,7 +1459,7 @@ class CameraController(
         val tripodActive = isTripodMode || timerSeconds > 0
         val maxIsoCap = (if (tripodActive) 100 else 800).coerceIn(isoRange.lower, isoRange.upper)
         val maxShutterMs = when {
-            tripodActive -> 1000L
+            tripodActive -> 2000L // Auto-Treppiede fino a 2.0s puliti a ISO 50-100!
             isUltraWideActive || !supportsOis -> 55L
             else -> 75L
         }
@@ -1163,8 +1596,8 @@ class CameraController(
         }.coerceIn(isoRange.lower, isoRange.upper)
 
         val maxShutterMs = when {
-            tripodActive && (mode == CaptureMode.NIGHT || mode == CaptureMode.MOON) -> 1000L // 1.0s pulitissimo a ISO 50-100!
-            tripodActive -> 600L // 0.6s su treppiede per HDR3/HDR5 a ISO 50-100
+            tripodActive && (mode == CaptureMode.NIGHT || mode == CaptureMode.MOON) -> 2000L // Auto-Treppiede fino a 2.0s a ISO 50-100!
+            tripodActive -> 1000L // 1.0s su treppiede per HDR3/HDR5 a ISO 50-100
             (isUltraWideActive || !supportsOis) && (mode == CaptureMode.NIGHT || mode == CaptureMode.MOON) -> 55L // 14mm 0.6x: 1/18s fermo
             (isUltraWideActive || !supportsOis) && mode == CaptureMode.HDR5 -> 45L
             (isUltraWideActive || !supportsOis) -> 40L
@@ -1178,7 +1611,7 @@ class CameraController(
             CaptureMode.HDR5 -> -0.85
             CaptureMode.HDR3 -> -0.60
             CaptureMode.NIGHT, CaptureMode.MOON -> -0.20
-            CaptureMode.PRO -> -0.30
+            else -> -0.30
         }
 
         // Calcola l'esposizione fisica reale della scena dal preview (includendo eventuale postRawBoost)
@@ -1201,7 +1634,7 @@ class CameraController(
         val baseFrameCount = when (mode) {
             CaptureMode.HDR5, CaptureMode.NIGHT, CaptureMode.MOON -> 8
             CaptureMode.HDR3 -> 6
-            CaptureMode.PRO -> 4
+            else -> 4
         }
         // Su treppiede con tempi lunghi (>0.25s) 6 frame a ISO 50-100 sono già rumore-zero e molto più reattivi
         val frameCount = if (tripodActive && chosenExpNs > 250_000_000L) minOf(baseFrameCount, 6) else baseFrameCount
@@ -1288,7 +1721,7 @@ class CameraController(
                 CaptureMode.HDR5 -> 0.95f
                 CaptureMode.NIGHT, CaptureMode.MOON -> 0.85f
                 CaptureMode.HDR3 -> 0.72f
-                CaptureMode.PRO -> 0.35f
+                else -> 0.35f
             }
 
             onStep("Fusione RAW 16-bit lineare + Demosaic C++ ($ingestedFrames frame)…")
@@ -1456,6 +1889,7 @@ class CameraController(
             }
             DngCreator(chars, result).use { creator ->
                 creator.setOrientation(exifOrient)
+                getLastKnownLocationSafe()?.let { loc -> creator.setLocation(loc) }
                 resolver.openOutputStream(uri)?.use { out ->
                     creator.writeImage(out, rawImage)
                 }
@@ -1792,7 +2226,7 @@ class CameraController(
                 val exif = ExifInterface(pfd.fileDescriptor)
                 exif.setAttribute(ExifInterface.TAG_MAKE, Build.MANUFACTURER)
                 exif.setAttribute(ExifInterface.TAG_MODEL, Build.MODEL)
-                exif.setAttribute(ExifInterface.TAG_SOFTWARE, "Disint Camera v3.2 RAW+AI ${mode.label}")
+                exif.setAttribute(ExifInterface.TAG_SOFTWARE, "Disint Camera v3.3 RAW+AI ${mode.label}")
                 if (exif.getAttribute(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY).isNullOrEmpty()) {
                     exif.setAttribute(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY, iso.toString())
                 }
@@ -1802,6 +2236,7 @@ class CameraController(
                 preservedExif?.fNumber?.let { if (exif.getAttribute(ExifInterface.TAG_F_NUMBER).isNullOrEmpty()) exif.setAttribute(ExifInterface.TAG_F_NUMBER, it) }
                 preservedExif?.focalLength?.let { if (exif.getAttribute(ExifInterface.TAG_FOCAL_LENGTH).isNullOrEmpty()) exif.setAttribute(ExifInterface.TAG_FOCAL_LENGTH, it) }
                 preservedExif?.focal35?.let { if (exif.getAttribute(ExifInterface.TAG_FOCAL_LENGTH_IN_35MM_FILM).isNullOrEmpty()) exif.setAttribute(ExifInterface.TAG_FOCAL_LENGTH_IN_35MM_FILM, it) }
+                getLastKnownLocationSafe()?.let { loc -> exif.setGpsInfo(loc) }
                 exif.saveAttributes()
             }
         } catch (_: Exception) {}

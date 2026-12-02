@@ -840,6 +840,279 @@ FloatImg runSyntheticHdrPlus(const std::vector<Frame> &frames, int w, int h, int
     return runMertensFusion(synth, w, h, 1);
 }
 
+// ---------------- ND DIGITALE (ACQUA SETA LINEARE + SCIE LUMINOSE NOTTURNE) ----------------
+
+FloatImg runNdSilkWater(const std::vector<Frame> &frames, int w, int h) {
+    int n = static_cast<int>(frames.size());
+    FloatImg out(w, h, 3);
+    // LUT veloce sRGB -> Luce Lineare (gamma 2.2) per vera integrazione fotografica stile filtro ND!
+    float srgbToLin[256];
+    for (int i = 0; i < 256; ++i) {
+        srgbToLin[i] = std::pow(static_cast<float>(i) / 255.0f, 2.2f);
+    }
+    const float invN = 1.0f / static_cast<float>(std::max(1, n));
+    constexpr float invGamma = 1.0f / 2.2f;
+
+    parallelFor(h, [&](int ys, int ye) {
+        for (int y = ys; y < ye; ++y) {
+            size_t row = static_cast<size_t>(y) * w;
+            for (int x = 0; x < w; ++x) {
+                size_t i3 = (row + x) * 3;
+                float sumR = 0.0f, sumG = 0.0f, sumB = 0.0f;
+                for (int k = 0; k < n; ++k) {
+                    const uint8_t *fk = frames[k].rgb.data();
+                    sumR += srgbToLin[fk[i3]];
+                    sumG += srgbToLin[fk[i3 + 1]];
+                    sumB += srgbToLin[fk[i3 + 2]];
+                }
+                out.data[i3]     = std::pow(clampf(sumR * invN, 0.0f, 1.0f), invGamma);
+                out.data[i3 + 1] = std::pow(clampf(sumG * invN, 0.0f, 1.0f), invGamma);
+                out.data[i3 + 2] = std::pow(clampf(sumB * invN, 0.0f, 1.0f), invGamma);
+            }
+        }
+    });
+    return out;
+}
+
+FloatImg runNdLightTrails(const std::vector<Frame> &frames, int w, int h) {
+    int n = static_cast<int>(frames.size());
+    FloatImg out(w, h, 3);
+    float srgbToLin[256];
+    for (int i = 0; i < 256; ++i) {
+        srgbToLin[i] = std::pow(static_cast<float>(i) / 255.0f, 2.2f);
+    }
+    const float invN = 1.0f / static_cast<float>(std::max(1, n));
+    constexpr float invGamma = 1.0f / 2.2f;
+    constexpr float inv255 = 1.0f / 255.0f;
+
+    parallelFor(h, [&](int ys, int ye) {
+        for (int y = ys; y < ye; ++y) {
+            size_t row = static_cast<size_t>(y) * w;
+            for (int x = 0; x < w; ++x) {
+                size_t i3 = (row + x) * 3;
+                float sumR = 0.0f, sumG = 0.0f, sumB = 0.0f;
+                float peakLum = -1.0f;
+                float peakR = 0.0f, peakG = 0.0f, peakB = 0.0f;
+                for (int k = 0; k < n; ++k) {
+                    const uint8_t *fk = frames[k].rgb.data();
+                    uint8_t r8 = fk[i3], g8 = fk[i3 + 1], b8 = fk[i3 + 2];
+                    sumR += srgbToLin[r8];
+                    sumG += srgbToLin[g8];
+                    sumB += srgbToLin[b8];
+
+                    float rf = r8 * inv255, gf = g8 * inv255, bf = b8 * inv255;
+                    float lum = 0.299f * rf + 0.587f * gf + 0.114f * bf;
+                    if (lum > peakLum) {
+                        peakLum = lum;
+                        peakR = rf;
+                        peakG = gf;
+                        peakB = bf;
+                    }
+                }
+                float baseR = std::pow(clampf(sumR * invN, 0.0f, 1.0f), invGamma);
+                float baseG = std::pow(clampf(sumG * invN, 0.0f, 1.0f), invGamma);
+                float baseB = std::pow(clampf(sumB * invN, 0.0f, 1.0f), invGamma);
+                float baseLum = 0.299f * baseR + 0.587f * baseG + 0.114f * baseB;
+
+                // Se un faro/scia supera nettamente la media statica, fonde fluidamente il picco luminoso!
+                float trailDiff = peakLum - baseLum;
+                float trailAlpha = clampf((trailDiff - 0.06f) / 0.14f, 0.0f, 1.0f);
+                out.data[i3]     = baseR * (1.0f - trailAlpha) + peakR * trailAlpha;
+                out.data[i3 + 1] = baseG * (1.0f - trailAlpha) + peakG * trailAlpha;
+                out.data[i3 + 2] = baseB * (1.0f - trailAlpha) + peakB * trailAlpha;
+            }
+        }
+    });
+    return out;
+}
+
+// ---------------- FOCUS STACKING (ALLINEAMENTO FOCUS-BREATHING + FUSIONE NITIDEZZA MULTI-BANDA) ----------------
+
+void alignFocusBreathingFrame(const Frame &ref, Frame &tgt) {
+    int w = ref.w, h = ref.h;
+    int mw = w / 4, mh = h / 4;
+    if (mw < 64 || mh < 48) return;
+
+    int hw = w / 2, hh = h / 2;
+    std::vector<uint8_t> r2 = downsampleGray2x(ref.lum, w, h, hw, hh);
+    std::vector<uint8_t> t2 = downsampleGray2x(tgt.lum, w, h, hw, hh);
+    std::vector<uint8_t> r4 = downsampleGray2x(r2, hw, hh, mw, mh);
+    std::vector<uint8_t> t4 = downsampleGray2x(t2, hw, hh, mw, mh);
+
+    // Ricerca rapida (scale focus-breathing 0.97..1.03 + shift dx/dy) su luminanza 1/4
+    float bestScale = 1.0f;
+    int bestDx = 0, bestDy = 0;
+    uint64_t bestErr = UINT64_MAX;
+    float cx = mw * 0.5f, cy = mh * 0.5f;
+
+    for (int si = -7; si <= 7; ++si) {
+        float sc = 1.0f + si * 0.004f;
+        for (int dy = -6; dy <= 6; dy += 2) {
+            for (int dx = -6; dx <= 6; dx += 2) {
+                uint64_t err = 0;
+                uint64_t cnt = 0;
+                for (int y = mh / 8; y < (mh * 7) / 8; y += 3) {
+                    int sy = static_cast<int>(std::lround((y - cy) * sc + cy)) + dy;
+                    if (sy < 0 || sy >= mh) continue;
+                    const uint8_t *rRow = &r4[y * mw];
+                    const uint8_t *tRow = &t4[sy * mw];
+                    for (int x = mw / 8; x < (mw * 7) / 8; x += 3) {
+                        int sx = static_cast<int>(std::lround((x - cx) * sc + cx)) + dx;
+                        if (sx < 0 || sx >= mw) continue;
+                        err += static_cast<uint64_t>(std::abs(static_cast<int>(rRow[x]) - static_cast<int>(tRow[sx])));
+                        cnt++;
+                    }
+                }
+                if (cnt > 200) {
+                    uint64_t nErr = (err * 1000ULL) / cnt;
+                    if (nErr < bestErr) {
+                        bestErr = nErr;
+                        bestScale = sc;
+                        bestDx = dx;
+                        bestDy = dy;
+                    }
+                }
+            }
+        }
+    }
+
+    // Rifinitura 1px attorno al bestDx/bestDy
+    int refDx = bestDx, refDy = bestDy;
+    for (int dy = refDy - 2; dy <= refDy + 2; ++dy) {
+        for (int dx = refDx - 2; dx <= refDx + 2; ++dx) {
+            uint64_t err = 0, cnt = 0;
+            for (int y = mh / 8; y < (mh * 7) / 8; y += 2) {
+                int sy = static_cast<int>(std::lround((y - cy) * bestScale + cy)) + dy;
+                if (sy < 0 || sy >= mh) continue;
+                const uint8_t *rRow = &r4[y * mw];
+                const uint8_t *tRow = &t4[sy * mw];
+                for (int x = mw / 8; x < (mw * 7) / 8; x += 2) {
+                    int sx = static_cast<int>(std::lround((x - cx) * bestScale + cx)) + dx;
+                    if (sx < 0 || sx >= mw) continue;
+                    err += static_cast<uint64_t>(std::abs(static_cast<int>(rRow[x]) - static_cast<int>(tRow[sx])));
+                    cnt++;
+                }
+            }
+            if (cnt > 200) {
+                uint64_t nErr = (err * 1000ULL) / cnt;
+                if (nErr < bestErr) {
+                    bestErr = nErr;
+                    bestDx = dx;
+                    bestDy = dy;
+                }
+            }
+        }
+    }
+
+    if (std::fabs(bestScale - 1.0f) < 0.001f && bestDx == 0 && bestDy == 0) return;
+
+    float fullDx = bestDx * 4.0f;
+    float fullDy = bestDy * 4.0f;
+    float fcx = w * 0.5f, fcy = h * 0.5f;
+    std::vector<uint8_t> warpedRgb(tgt.rgb.size());
+    std::vector<uint8_t> warpedLum(tgt.lum.size());
+
+    parallelFor(h, [&](int ys, int ye) {
+        for (int y = ys; y < ye; ++y) {
+            float sy = clampf((y - fcy) * bestScale + fcy + fullDy, 0.0f, static_cast<float>(h - 1));
+            int y0 = static_cast<int>(sy);
+            int y1 = std::min(h - 1, y0 + 1);
+            float fy = sy - y0;
+            uint8_t *dRgb = &warpedRgb[static_cast<size_t>(y) * w * 3];
+            uint8_t *dLum = &warpedLum[static_cast<size_t>(y) * w];
+            for (int x = 0; x < w; ++x) {
+                float sx = clampf((x - fcx) * bestScale + fcx + fullDx, 0.0f, static_cast<float>(w - 1));
+                int x0 = static_cast<int>(sx);
+                int x1 = std::min(w - 1, x0 + 1);
+                float fx = sx - x0;
+                float w00 = (1.0f - fx) * (1.0f - fy), w10 = fx * (1.0f - fy);
+                float w01 = (1.0f - fx) * fy, w11 = fx * fy;
+                size_t i00 = static_cast<size_t>(y0) * w + x0;
+                size_t i10 = static_cast<size_t>(y0) * w + x1;
+                size_t i01 = static_cast<size_t>(y1) * w + x0;
+                size_t i11 = static_cast<size_t>(y1) * w + x1;
+                for (int c = 0; c < 3; ++c) {
+                    dRgb[x * 3 + c] = clampU8(tgt.rgb[i00 * 3 + c] * w00 + tgt.rgb[i10 * 3 + c] * w10 +
+                                              tgt.rgb[i01 * 3 + c] * w01 + tgt.rgb[i11 * 3 + c] * w11);
+                }
+                dLum[x] = clampU8(tgt.lum[i00] * w00 + tgt.lum[i10] * w10 +
+                                  tgt.lum[i01] * w01 + tgt.lum[i11] * w11);
+            }
+        }
+    });
+    tgt.rgb.swap(warpedRgb);
+    tgt.lum.swap(warpedLum);
+    LOGI("Focus-breathing align: scale=%.4f dx=%.1f dy=%.1f", bestScale, fullDx, fullDy);
+}
+
+FloatImg runFocusStackFusion(std::vector<Frame> &frames, int w, int h) {
+    int n = static_cast<int>(frames.size());
+    size_t nPix = static_cast<size_t>(w) * h;
+    // Allinea ogni piano di fuoco al piano mediano (compensa focus breathing!)
+    int refIdx = n / 2;
+    for (int k = 0; k < n; ++k) {
+        if (k == refIdx) continue;
+        alignFocusBreathingFrame(frames[refIdx], frames[k]);
+    }
+
+    // Calcola mappa di energia nitidezza (Laplaciano + gradiente Sobel) lisciata con blur 5x5 per zero aloni!
+    std::vector<FloatImg> sharpMaps;
+    sharpMaps.reserve(n);
+    for (int k = 0; k < n; ++k) {
+        FloatImg rawSharp(w, h, 1);
+        const uint8_t *lum = frames[k].lum.data();
+        parallelFor(h, [&](int ys, int ye) {
+            for (int y = ys; y < ye; ++y) {
+                int ym = std::max(0, y - 1);
+                int yp = std::min(h - 1, y + 1);
+                const uint8_t *rM = &lum[static_cast<size_t>(ym) * w];
+                const uint8_t *rC = &lum[static_cast<size_t>(y) * w];
+                const uint8_t *rP = &lum[static_cast<size_t>(yp) * w];
+                float *dst = &rawSharp.data[static_cast<size_t>(y) * w];
+                for (int x = 0; x < w; ++x) {
+                    int xm = std::max(0, x - 1);
+                    int xp = std::min(w - 1, x + 1);
+                    int c = rC[x];
+                    int lap = std::abs(4 * c - rM[x] - rP[x] - rC[xm] - rC[xp]);
+                    int gx = std::abs((rM[xp] + 2 * rC[xp] + rP[xp]) - (rM[xm] + 2 * rC[xm] + rP[xm]));
+                    int gy = std::abs((rP[xm] + 2 * rP[x] + rP[xp]) - (rM[xm] + 2 * rM[x] + rM[xp]));
+                    dst[x] = (static_cast<float>(lap) + 0.35f * static_cast<float>(gx + gy)) * (1.0f / 255.0f);
+                }
+            }
+        });
+        // Doppia sfocatura per coerenza spaziale morbida (evita artefatti a scacchiera!)
+        sharpMaps.push_back(blur5x5(blur5x5(rawSharp)));
+    }
+
+    // Fusione nitida pesata: usa potenza 3.2 sulle energie per scegliere nettamente il piano più a fuoco!
+    FloatImg out(w, h, 3);
+    parallelFor(h, [&](int ys, int ye) {
+        constexpr float inv255 = 1.0f / 255.0f;
+        for (int y = ys; y < ye; ++y) {
+            size_t row = static_cast<size_t>(y) * w;
+            for (int x = 0; x < w; ++x) {
+                size_t i = row + x;
+                size_t i3 = i * 3;
+                float sumR = 0.0f, sumG = 0.0f, sumB = 0.0f, sumW = 0.0f;
+                for (int k = 0; k < n; ++k) {
+                    float e = sharpMaps[k].data[i] + 1e-3f;
+                    float wt = e * e * e; // cubo: premia nettamente il piano a fuoco!
+                    const uint8_t *fk = frames[k].rgb.data();
+                    sumR += fk[i3]     * inv255 * wt;
+                    sumG += fk[i3 + 1] * inv255 * wt;
+                    sumB += fk[i3 + 2] * inv255 * wt;
+                    sumW += wt;
+                }
+                float invW = 1.0f / std::max(1e-6f, sumW);
+                out.data[i3]     = clampf(sumR * invW, 0.0f, 1.0f);
+                out.data[i3 + 1] = clampf(sumG * invW, 0.0f, 1.0f);
+                out.data[i3 + 2] = clampf(sumB * invW, 0.0f, 1.0f);
+            }
+        }
+    });
+    return out;
+}
+
 // ---------------- FINISHING PRO: SVILUPPO FOTOGRAFICO COMPLETO (pro_color_grade.h) + MICRO-DETTAGLIO Y ----------------
 
 void applyFinishingAndWriteBitmap(const FloatImg &src, float detailStrength, int colorProfile, int iso,
@@ -1028,48 +1301,60 @@ Java_it_disint_camera_HdrNative_processToBitmap(
     int n = static_cast<int>(s->frames.size());
     int origRefIdx = n / 2;
 
-    // Allineamento Google HDR+ a 2 stadi (globale +-384px + griglia locale 8x6) con scarto frame mossi!
-    std::vector<Frame> validFrames;
-    int newRefIdx = 0;
-    if (n > 1) {
-        validFrames.reserve(n);
-        for (int k = 0; k < n; ++k) {
-            if (k == origRefIdx) {
-                newRefIdx = static_cast<int>(validFrames.size());
-                validFrames.push_back(std::move(s->frames[k]));
-            }
-        }
-        // Riordina preservando la sequenza: allinea ogni altro frame rispetto a validFrames[0] (ref)
-        for (int k = 0; k < n; ++k) {
-            if (k == origRefIdx) continue;
-            if (alignFrameTwoStage(validFrames[0], s->frames[k])) {
-                validFrames.push_back(std::move(s->frames[k]));
-            }
-        }
-        newRefIdx = 0;
-    } else {
-        validFrames.push_back(std::move(s->frames[0]));
-        newRefIdx = 0;
-    }
-
-    int vn = static_cast<int>(validFrames.size());
-    LOGI("Fusion using %d/%d aligned frames (refIdx=%d)", vn, n, newRefIdx);
-
+    // Modalità speciali ND Digitale (4=Acqua Seta, 5=Scie Luminose) e Focus Stacking (6) hanno allineamento dedicato!
     FloatImg fused;
-    if (mode == 3) {
-        // Synthetic HDR+ (stile Google HDR+: stacking veloce + 3 esposizioni sintetiche Mertens, ZERO mosso!)
-        fused = runSyntheticHdrPlus(validFrames, w, h, newRefIdx);
-    } else if (vn == 1) {
-        fused = FloatImg(w, h, 3);
-        const uint8_t *src = validFrames[0].rgb.data();
-        constexpr float inv255 = 1.0f / 255.0f;
-        for (size_t i = 0; i < fused.data.size(); ++i) fused.data[i] = src[i] * inv255;
-    } else if (mode == 2) {
-        fused = runSuperCleanStack(validFrames, w, h, newRefIdx, false);
-    } else if (mode == 1) {
-        fused = runSuperCleanStack(validFrames, w, h, newRefIdx, true);
+    if (mode == 6) {
+        // Focus Stacking: allineamento focus-breathing + fusione nitidezza multi-piano
+        fused = (n > 1) ? runFocusStackFusion(s->frames, w, h) : [&]() {
+            FloatImg f(w, h, 3);
+            const uint8_t *src = s->frames[0].rgb.data();
+            for (size_t i = 0; i < f.data.size(); ++i) f.data[i] = src[i] * (1.0f / 255.0f);
+            return f;
+        }();
+    } else if (mode == 4 || mode == 5) {
+        // ND Digitale (Acqua Seta / Scie Luminose): NON applica warp locale a tile per non deformare acqua/scie!
+        fused = (mode == 4) ? runNdSilkWater(s->frames, w, h) : runNdLightTrails(s->frames, w, h);
     } else {
-        fused = runMertensFusion(validFrames, w, h, newRefIdx);
+        // Allineamento Google HDR+ a 2 stadi (globale +-384px + griglia locale 8x6) con scarto frame mossi!
+        std::vector<Frame> validFrames;
+        int newRefIdx = 0;
+        if (n > 1) {
+            validFrames.reserve(n);
+            for (int k = 0; k < n; ++k) {
+                if (k == origRefIdx) {
+                    newRefIdx = static_cast<int>(validFrames.size());
+                    validFrames.push_back(std::move(s->frames[k]));
+                }
+            }
+            for (int k = 0; k < n; ++k) {
+                if (k == origRefIdx) continue;
+                if (alignFrameTwoStage(validFrames[0], s->frames[k])) {
+                    validFrames.push_back(std::move(s->frames[k]));
+                }
+            }
+            newRefIdx = 0;
+        } else {
+            validFrames.push_back(std::move(s->frames[0]));
+            newRefIdx = 0;
+        }
+
+        int vn = static_cast<int>(validFrames.size());
+        LOGI("Fusion using %d/%d aligned frames (refIdx=%d)", vn, n, newRefIdx);
+
+        if (mode == 3) {
+            fused = runSyntheticHdrPlus(validFrames, w, h, newRefIdx);
+        } else if (vn == 1) {
+            fused = FloatImg(w, h, 3);
+            const uint8_t *src = validFrames[0].rgb.data();
+            constexpr float inv255 = 1.0f / 255.0f;
+            for (size_t i = 0; i < fused.data.size(); ++i) fused.data[i] = src[i] * inv255;
+        } else if (mode == 2) {
+            fused = runSuperCleanStack(validFrames, w, h, newRefIdx, false);
+        } else if (mode == 1) {
+            fused = runSuperCleanStack(validFrames, w, h, newRefIdx, true);
+        } else {
+            fused = runMertensFusion(validFrames, w, h, newRefIdx);
+        }
     }
 
     applyFinishingAndWriteBitmap(fused, detailStrength, colorProfile, iso, static_cast<uint32_t *>(pixels), w, h);
@@ -1400,6 +1685,54 @@ Java_it_disint_camera_HdrNative_exportFrameToBitmap(
                  (static_cast<uint32_t>(G) << 8) | static_cast<uint32_t>(R);
     }
     AndroidBitmap_unlockPixels(env, outBitmap);
+    return JNI_TRUE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_it_disint_camera_HdrNative_sharpenStoryBitmap(JNIEnv *env, jobject thiz, jobject inOutBitmap, jfloat amount) {
+    (void) thiz;
+    AndroidBitmapInfo info;
+    if (AndroidBitmap_getInfo(env, inOutBitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS) return JNI_FALSE;
+    int w = static_cast<int>(info.width);
+    int h = static_cast<int>(info.height);
+    if (w < 16 || h < 16) return JNI_FALSE;
+
+    void *px = nullptr;
+    if (AndroidBitmap_lockPixels(env, inOutBitmap, &px) != ANDROID_BITMAP_RESULT_SUCCESS) return JNI_FALSE;
+    auto *argb = static_cast<uint32_t *>(px);
+
+    std::vector<uint32_t> copy(argb, argb + static_cast<size_t>(w) * h);
+    float amt = clampf(amount, 0.0f, 1.0f);
+
+    // Output sharpening mirato anti-compressione WhatsApp/Instagram (micro-raggio 3x3 su Y, zero aloni!)
+    parallelFor(h, [&](int ys, int ye) {
+        for (int y = ys; y < ye; ++y) {
+            int ym = std::max(0, y - 1);
+            int yp = std::min(h - 1, y + 1);
+            size_t row = static_cast<size_t>(y) * w;
+            for (int x = 0; x < w; ++x) {
+                int xm = std::max(0, x - 1);
+                int xp = std::min(w - 1, x + 1);
+                auto lum = [](uint32_t p) -> float {
+                    return 0.299f * (p & 0xFFu) + 0.587f * ((p >> 8) & 0xFFu) + 0.114f * ((p >> 16) & 0xFFu);
+                };
+                uint32_t cp = copy[row + x];
+                float yc = lum(cp);
+                float yb = (lum(copy[static_cast<size_t>(ym) * w + x]) +
+                            lum(copy[static_cast<size_t>(yp) * w + x]) +
+                            lum(copy[row + xm]) + lum(copy[row + xp])) * 0.25f;
+                float dy = yc - yb;
+                if (std::fabs(dy) < 2.2f) continue; // ignora micro-rumore
+                float delta = clampf(dy * amt, -22.0f, 22.0f);
+                uint8_t R = clampU8((cp & 0xFFu) + delta);
+                uint8_t G = clampU8(((cp >> 8) & 0xFFu) + delta);
+                uint8_t B = clampU8(((cp >> 16) & 0xFFu) + delta);
+                argb[row + x] = (0xFFu << 24) | (static_cast<uint32_t>(B) << 16) |
+                                (static_cast<uint32_t>(G) << 8) | static_cast<uint32_t>(R);
+            }
+        }
+    });
+    AndroidBitmap_unlockPixels(env, inOutBitmap);
     return JNI_TRUE;
 }
 

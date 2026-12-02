@@ -54,6 +54,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private lateinit var warmthBtn: TextView
     private lateinit var detailBtn: TextView
     private lateinit var aebBtn: TextView
+    private lateinit var guide916Btn: TextView
+    private lateinit var gpsBtn: TextView
 
     private lateinit var cameraController: CameraController
     private lateinit var sensorManager: SensorManager
@@ -66,9 +68,13 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private var manualEvOverride: Boolean = false
     private var selectedMode: CaptureMode = CaptureMode.HDR3
     private var timerSeconds: Int = 0 // 0, 2, 5
-    private var warmthLevel: Int = 1 // 0 = Neutro, 1 = Tramonto (+0.40), 2 = Caldo (+0.85)
-    private var detailLevel: Int = 1 // 0 = Morbido (0.15), 1 = Nitido (0.42), 2 = Ultra (0.72)
+    private var warmthLevel: Int = 1 // 0=Neutro, 1=Tramonto, 2=Caldo+, 3=Mare, 4=Montagna
+    private var detailLevel: Int = 1 // 0=Morbido, 1=Nitido, 2=Ultra
     private var saveBrackets: Boolean = false
+    private var geotagEnabled: Boolean = true
+    private var showGridPref: Boolean = true
+    private var showZebrasPref: Boolean = false
+    private var show916Pref: Boolean = false
     private var lastSavedUri: Uri? = null
     private var isShooting: Boolean = false
     private var deviceOrientationDeg: Int = 0
@@ -83,8 +89,61 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         else Toast.makeText(this, "Serve il permesso Fotocamera per scattare", Toast.LENGTH_LONG).show()
     }
 
+    private val locPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { res ->
+        val ok = res[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+                 res[Manifest.permission.ACCESS_COARSE_LOCATION] == true
+        geotagEnabled = ok
+        cameraController.geotagEnabled = ok
+        savePrefs()
+        refreshTopChips()
+        showBanner(
+            if (ok) "📍 Geotag GPS attivo: le coordinate verranno salvate negli EXIF"
+            else "📍 Permesso posizione non concesso: Geotag GPS disattivato",
+            autoHideMs = 2600L
+        )
+    }
+
+    private fun loadPrefs() {
+        val p = getSharedPreferences("disint_camera_prefs", Context.MODE_PRIVATE)
+        isAutoBestMode = p.getBoolean("isAutoBestMode", true)
+        val modeName = p.getString("selectedMode", CaptureMode.HDR3.name) ?: CaptureMode.HDR3.name
+        selectedMode = CaptureMode.values().firstOrNull { it.name == modeName } ?: CaptureMode.HDR3
+        timerSeconds = p.getInt("timerSeconds", 0).let { if (it in listOf(0, 2, 5)) it else 0 }
+        warmthLevel = p.getInt("warmthLevel", 1).coerceIn(0, 4)
+        detailLevel = p.getInt("detailLevel", 1).coerceIn(0, 2)
+        saveBrackets = p.getBoolean("saveBrackets", false)
+        showGridPref = p.getBoolean("showGrid", true)
+        showZebrasPref = p.getBoolean("showZebras", false)
+        show916Pref = p.getBoolean("show916Guide", false)
+        geotagEnabled = p.getBoolean("geotagEnabled", true)
+    }
+
+    private fun savePrefs() {
+        getSharedPreferences("disint_camera_prefs", Context.MODE_PRIVATE).edit()
+            .putBoolean("isAutoBestMode", isAutoBestMode)
+            .putString("selectedMode", selectedMode.name)
+            .putInt("timerSeconds", timerSeconds)
+            .putInt("warmthLevel", warmthLevel)
+            .putInt("detailLevel", detailLevel)
+            .putBoolean("saveBrackets", saveBrackets)
+            .putBoolean("showGrid", showGridPref)
+            .putBoolean("showZebras", showZebrasPref)
+            .putBoolean("show916Guide", show916Pref)
+            .putBoolean("geotagEnabled", geotagEnabled)
+            .apply()
+    }
+
+    private fun hasLocationPermission(): Boolean {
+        val fine = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        val coarse = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        return fine || coarse
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        loadPrefs()
 
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
         accelSensor = sensorManager.getDefaultSensor(Sensor.TYPE_GRAVITY)
@@ -109,16 +168,20 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
         timerBtn = makeTopChip("⏱ 0s") {
             timerSeconds = when (timerSeconds) { 0 -> 2; 2 -> 5; else -> 0 }
+            savePrefs()
             refreshTopChips()
         }
         gridBtn = makeTopChip("⊞ Griglia") {
-            overlayView.showGrid = !overlayView.showGrid
+            showGridPref = !showGridPref
+            overlayView.showGrid = showGridPref
             overlayView.invalidate()
+            savePrefs()
             refreshTopChips()
         }
         warmthBtn = makeTopChip("🌅 Tram.") {
             manualStyleOverride = true
             warmthLevel = (warmthLevel + 1) % 5
+            savePrefs()
             refreshTopChips()
             val msg = when (warmthLevel) {
                 0 -> "Colore Neutro: toni fedeli naturali"
@@ -132,6 +195,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         detailBtn = makeTopChip("✦ Nitido") {
             manualStyleOverride = true
             detailLevel = (detailLevel + 1) % 3
+            savePrefs()
             refreshTopChips()
             val msg = when (detailLevel) {
                 0 -> "Dettaglio Morbido: naturale, ideale di notte ad alti ISO"
@@ -142,6 +206,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
         aebBtn = makeTopChip("DNG") {
             saveBrackets = !saveBrackets
+            savePrefs()
             refreshTopChips()
             val msg = if (saveBrackets) {
                 "DNG+ ATTIVO: salva in Galleria sia il JPG 100% fuso sia il file RAW .DNG 12-bit originale"
@@ -153,7 +218,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         listOf(timerBtn, gridBtn, warmthBtn, detailBtn, aebBtn).forEach { topBar.addView(it) }
         root.addView(topBar)
 
-        // Barra telemetria sensore live + pulsante diagnostica hardware ℹ HW
+        // Barra telemetria sensore live + pulsanti rapidi ▯ 9:16, 📍 GPS e ℹ HW
         val telemetryRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -163,22 +228,69 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         telemetryText = TextView(this).apply {
             text = "Disint Camera Pro · Inizializzazione sensore…"
             gravity = Gravity.CENTER_VERTICAL
-            textSize = 11f
+            textSize = 10.5f
             maxLines = 1
             typeface = Typeface.MONOSPACE
             setTextColor(Color.parseColor("#94A3B8"))
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
+        guide916Btn = TextView(this).apply {
+            text = "▯ 9:16"
+            textSize = 10f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(6), dp(3), dp(6), dp(3))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = dp(4)
+            }
+            setOnClickListener {
+                show916Pref = !show916Pref
+                overlayView.show916Guide = show916Pref
+                overlayView.invalidate()
+                savePrefs()
+                refreshTopChips()
+                showBanner(if (show916Pref) "▯ Cornice guida 9:16 attiva (ritaglio perfetto per Storie/Reels)" else "▯ Cornice guida 9:16 disattivata", autoHideMs = 2200L)
+            }
+        }
+        gpsBtn = TextView(this).apply {
+            text = "📍GPS"
+            textSize = 10f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(6), dp(3), dp(6), dp(3))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = dp(4)
+            }
+            setOnClickListener {
+                if (!geotagEnabled || !hasLocationPermission()) {
+                    if (hasLocationPermission()) {
+                        geotagEnabled = true
+                        cameraController.geotagEnabled = true
+                        savePrefs()
+                        refreshTopChips()
+                        showBanner("📍 Geotag GPS EXIF attivato", autoHideMs = 2000L)
+                    } else {
+                        locPermLauncher.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION))
+                    }
+                } else {
+                    geotagEnabled = false
+                    cameraController.geotagEnabled = false
+                    savePrefs()
+                    refreshTopChips()
+                    showBanner("📍 Geotag GPS EXIF disattivato", autoHideMs = 2000L)
+                }
+            }
+        }
         val hwBtn = TextView(this).apply {
             text = "ℹ HW"
-            textSize = 10.5f
+            textSize = 10f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor("#38BDF8"))
             background = pillBg("#0F2138", "#38BDF8", 12)
-            setPadding(dp(8), dp(3), dp(8), dp(3))
+            setPadding(dp(7), dp(3), dp(7), dp(3))
             setOnClickListener { showHardwareDiagnostics() }
         }
         telemetryRow.addView(telemetryText)
+        telemetryRow.addView(guide916Btn)
+        telemetryRow.addView(gpsBtn)
         telemetryRow.addView(hwBtn)
         root.addView(telemetryRow)
 
@@ -276,16 +388,20 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         evRow.addView(evSeek)
         bottomPanel.addView(evRow)
 
-        // Riga Modalità (HDR 3 | HDR 5 | NOTTE | PRO)
-        modeRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
+        // Riga Modalità scorrevole orizzontalmente (★ AUTO | HDR 3 | HDR 5 | NOTTE | 🌙 LUNA | 🌊 ND | 🌌 STELLE | 🔍 FOCUS | PRO)
+        val modeScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 bottomMargin = dp(10)
             }
         }
-        bottomPanel.addView(modeRow)
+        modeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        modeScroll.addView(modeRow)
+        bottomPanel.addView(modeScroll)
 
-        // Riga Scatto (Miniatura | Scatto Pro | Blocco AE/AF)
+        // Riga Scatto (Miniatura Revisione 1:1 | Scatto Pro | Blocco AE/AF)
         val shutterRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -297,13 +413,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             layoutParams = LinearLayout.LayoutParams(dp(54), dp(54))
             setOnClickListener {
                 val u = lastSavedUri ?: return@setOnClickListener
-                try {
-                    val i = Intent(Intent.ACTION_VIEW).apply {
-                        setDataAndType(u, "image/jpeg")
-                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                    }
-                    startActivity(i)
-                } catch (_: Exception) {}
+                PhotoReviewDialog(this@MainActivity, u, scope).show()
             }
         }
 
@@ -372,8 +482,28 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             }
         )
 
+        cameraController.geotagEnabled = geotagEnabled
+        overlayView.showGrid = showGridPref
+        overlayView.showZebras = showZebrasPref
+        overlayView.show916Guide = show916Pref
+        overlayView.showBestShotCoach = isAutoBestMode
+
         overlayView.setOnTouchListener { v, event ->
             if (event.action == MotionEvent.ACTION_DOWN) {
+                // Toccando l'istogramma in alto a destra si attiva/disattiva la Zebra alte luci!
+                if (overlayView.isInsideHistogram(event.x, event.y)) {
+                    showZebrasPref = !showZebrasPref
+                    overlayView.showZebras = showZebrasPref
+                    overlayView.invalidate()
+                    savePrefs()
+                    overlayView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    showBanner(
+                        if (showZebrasPref) "🦓 Zebra alte luci ATTIVO (tratteggio rosso sulle zone bruciate)"
+                        else "🦓 Zebra alte luci disattivato",
+                        autoHideMs = 2400L
+                    )
+                    return@setOnTouchListener true
+                }
                 val nx = (event.x / v.width).coerceIn(0.05f, 0.95f)
                 val ny = (event.y / v.height).coerceIn(0.05f, 0.95f)
                 overlayView.showFocusRing(event.x, event.y, CameraController.TAP_FOCUS_HOLD_MS)
@@ -557,6 +687,14 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
         aebBtn.text = if (saveBrackets) "🎞 DNG+" else "🎞 DNG"
         styleTopChip(aebBtn, saveBrackets)
+
+        guide916Btn.setTextColor(if (show916Pref) Color.parseColor("#0A101D") else Color.parseColor("#94A3B8"))
+        guide916Btn.background = if (show916Pref) pillBg("#FBBF24", "#FBBF24", 12) else pillBg("#141C2E", "#26334D", 12)
+
+        val gpsOn = geotagEnabled && hasLocationPermission()
+        gpsBtn.text = if (gpsOn) "📍GPS" else "📍Off"
+        gpsBtn.setTextColor(if (gpsOn) Color.parseColor("#34D399") else Color.parseColor("#64748B"))
+        gpsBtn.background = if (gpsOn) pillBg("#07261C", "#34D399", 12) else pillBg("#141C2E", "#26334D", 12)
     }
 
     private fun styleTopChip(tv: TextView, active: Boolean) {
@@ -609,14 +747,14 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         modeRow.addView(TextView(this).apply {
             text = "★ AUTO"
             gravity = Gravity.CENTER
-            textSize = 10.5f
+            textSize = 11f
             maxLines = 1
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(if (isAutoBestMode) Color.parseColor("#0A101D") else Color.parseColor("#FBBF24"))
             background = if (isAutoBestMode) pillBg("#FBBF24", "#FBBF24", 16) else pillBg("#1C1A10", "#6B5314", 16)
-            setPadding(dp(3), dp(7), dp(3), dp(7))
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.15f).apply {
-                setMargins(dp(2), 0, dp(2), 0)
+            setPadding(dp(11), dp(7), dp(11), dp(7))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                setMargins(dp(3), 0, dp(3), 0)
             }
             setOnClickListener {
                 isAutoBestMode = true
@@ -626,54 +764,77 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 overlayView.invalidate()
                 shutterBtn.text = "★\n${selectedMode.label}"
                 updateShutterRing(isPerfect = false)
+                savePrefs()
                 refreshModeRow()
                 showBanner("★ Scatto Migliore attivo: guida l'inquadratura e imposta automaticamente la qualità ottimale", autoHideMs = 3000L)
             }
         })
 
-        // 2. Modalità manuali (HDR 3 | HDR 5 | NOTTE | LUNA | PRO)
+        // 2. Modalità manuali e creative (HDR 3 | HDR 5 | NOTTE | 🌙 LUNA | 🌊 ND | 🌌 STELLE | 🔍 FOCUS | PRO)
         CaptureMode.values().forEach { m ->
             val active = !isAutoBestMode && m == selectedMode
-            val isMoon = m == CaptureMode.MOON
+            val chipLabel = when (m) {
+                CaptureMode.MOON -> "🌙 LUNA"
+                CaptureMode.ND_FILTER -> "🌊 ND"
+                CaptureMode.ASTRO -> "🌌 STELLE"
+                CaptureMode.FOCUS_STACK -> "🔍 FOCUS"
+                else -> m.label
+            }
+            val isCreative = (m == CaptureMode.MOON || m == CaptureMode.ND_FILTER || m == CaptureMode.ASTRO || m == CaptureMode.FOCUS_STACK)
             modeRow.addView(TextView(this).apply {
-                text = if (isMoon) "🌙LUNA" else m.label
+                text = chipLabel
                 gravity = Gravity.CENTER
-                textSize = 10.5f
+                textSize = 11f
                 maxLines = 1
                 typeface = Typeface.DEFAULT_BOLD
                 setTextColor(
                     when {
-                        active && isMoon -> Color.parseColor("#0A101D")
+                        active && isCreative -> Color.parseColor("#0A101D")
                         active -> Color.parseColor("#052E16")
-                        isMoon -> Color.parseColor("#93C5FD")
+                        isCreative -> Color.parseColor("#93C5FD")
                         else -> Color.parseColor("#CBD5E1")
                     }
                 )
                 background = when {
-                    active && isMoon -> pillBg("#60A5FA", "#60A5FA", 16)
+                    active && isCreative -> pillBg("#60A5FA", "#60A5FA", 16)
                     active -> pillBg("#34D399", "#34D399", 16)
-                    isMoon -> pillBg("#0F1D33", "#2563EB", 16)
+                    isCreative -> pillBg("#0F1D33", "#2563EB", 16)
                     else -> pillBg("#141C2E", "#26334D", 16)
                 }
-                setPadding(dp(3), dp(7), dp(3), dp(7))
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                    setMargins(dp(2), 0, dp(2), 0)
+                setPadding(dp(10), dp(7), dp(10), dp(7))
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    setMargins(dp(3), 0, dp(3), 0)
                 }
                 setOnClickListener {
                     isAutoBestMode = false
                     selectedMode = m
                     overlayView.showBestShotCoach = false
                     overlayView.invalidate()
-                    shutterBtn.text = if (isMoon) "🌙\nLUNA" else m.label
+                    shutterBtn.text = when (m) {
+                        CaptureMode.MOON -> "🌙\nLUNA"
+                        CaptureMode.ND_FILTER -> "🌊\nND"
+                        CaptureMode.ASTRO -> "🌌\nSTELLE"
+                        CaptureMode.FOCUS_STACK -> "🔍\nFOCUS"
+                        else -> m.label
+                    }
                     updateShutterRing(isPerfect = false)
+                    savePrefs()
                     refreshModeRow()
-                    showBanner("${m.label}: ${m.desc}", autoHideMs = 2600L)
+                    showBanner("$chipLabel: ${m.desc}", autoHideMs = 2800L)
                 }
             })
         }
 
         if (isAutoBestMode) {
             shutterBtn.text = "★\n${selectedMode.label}"
+        } else {
+            shutterBtn.text = when (selectedMode) {
+                CaptureMode.MOON -> "🌙\nLUNA"
+                CaptureMode.ND_FILTER -> "🌊\nND"
+                CaptureMode.ASTRO -> "🌌\nSTELLE"
+                CaptureMode.FOCUS_STACK -> "🔍\nFOCUS"
+                else -> selectedMode.label
+            }
         }
     }
 

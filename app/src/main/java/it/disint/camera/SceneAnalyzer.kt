@@ -32,7 +32,10 @@ data class BestShotAnalysis(
     val targetNormX: Float,     // posizione ideale (regola dei terzi / composizione)
     val targetNormY: Float,
     val histBins: FloatArray,
-    val clippedHighlightPct: Float
+    val clippedHighlightPct: Float,
+    val zebraMask: ByteArray,
+    val zebraW: Int,
+    val zebraH: Int
 )
 
 /**
@@ -58,6 +61,32 @@ class SceneAnalyzer {
         lastIso: Int,
         lastExpNs: Long
     ): BestShotAnalysis {
+        // Estrae prima la mappa Zebra alte luci (in coordinate schermo 60x45, ~0.2ms!)
+        val zw = (bmp.width / 2).coerceAtLeast(1)
+        val zh = (bmp.height / 2).coerceAtLeast(1)
+        val zebraMask = ByteArray(zw * zh)
+        run {
+            val rawW = bmp.width
+            val rawH = bmp.height
+            val rawPx = IntArray(rawW * rawH)
+            bmp.getPixels(rawPx, 0, rawW, 0, 0, rawW, rawH)
+            for (zy in 0 until zh) {
+                val sy = (zy * 2).coerceAtMost(rawH - 1)
+                val sRow = sy * rawW
+                val zRow = zy * zw
+                for (zx in 0 until zw) {
+                    val sx = (zx * 2).coerceAtMost(rawW - 1)
+                    val c = rawPx[sRow + sx]
+                    val r = (c shr 16) and 0xFF
+                    val g = (c shr 8) and 0xFF
+                    val b = c and 0xFF
+                    if (r >= 246 || g >= 246 || b >= 246) {
+                        zebraMask[zRow + zx] = 1
+                    }
+                }
+            }
+        }
+
         // Se il telefono è in orizzontale (90° o 270°) o capovolto (180°), ruota la piccola bitmap
         // nell'orientamento reale del mondo così cielo, orizzonte e frecce guida sono sempre esatti!
         val orientedBmp = if (deviceOrientationDeg != 0) {
@@ -436,7 +465,10 @@ class SceneAnalyzer {
             targetNormX = smoothTgtX,
             targetNormY = smoothTgtY,
             histBins = normHist,
-            clippedHighlightPct = clipPct
+            clippedHighlightPct = clipPct,
+            zebraMask = zebraMask,
+            zebraW = zw,
+            zebraH = zh
         )
     }
 }

@@ -13,8 +13,32 @@ class ProOverlayView(context: Context) : View(context) {
     var showBestShotCoach: Boolean = true
     var colorProfilePreview: Int = 0 // 0=Neutro, 1=Tramonto, 2=Caldo+, 3=Mare, 4=Montagna
     var isTripodActive: Boolean = false
+    var showZebras: Boolean = false
+    var show916Guide: Boolean = false
 
     private val warmthOverlayPaint = Paint()
+    private val zebraPaint = Paint().apply {
+        color = Color.argb(175, 239, 68, 68)
+        strokeWidth = 3f
+    }
+    private val guideShadePaint = Paint().apply {
+        color = Color.argb(125, 4, 8, 16)
+    }
+    private val guideBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(190, 248, 250, 252)
+        style = Paint.Style.STROKE
+        strokeWidth = 2.5f
+    }
+    private val lastHistRect = RectF()
+    private var zebraMask: ByteArray? = null
+    private var zebraW: Int = 0
+    private var zebraH: Int = 0
+
+    fun isInsideHistogram(x: Float, y: Float): Boolean {
+        if (lastHistRect.isEmpty) return false
+        return x >= lastHistRect.left - 24f && x <= lastHistRect.right + 24f &&
+               y >= lastHistRect.top - 24f && y <= lastHistRect.bottom + 36f
+    }
 
     private var rollDeg: Float = 0f
     private var deviceOrientationDeg: Int = 0
@@ -127,6 +151,9 @@ class ProOverlayView(context: Context) : View(context) {
         if (analysis != null) {
             histBins = analysis.histBins
             clippedHighlightPct = analysis.clippedHighlightPct
+            zebraMask = analysis.zebraMask
+            zebraW = analysis.zebraW
+            zebraH = analysis.zebraH
         }
         invalidate()
     }
@@ -161,6 +188,44 @@ class ProOverlayView(context: Context) : View(context) {
             2 -> { warmthOverlayPaint.color = Color.argb(26, 255, 130, 40); canvas.drawRect(0f, 0f, w, h, warmthOverlayPaint) }
             3 -> { warmthOverlayPaint.color = Color.argb(15, 20, 175, 240); canvas.drawRect(0f, 0f, w, h, warmthOverlayPaint) }
             4 -> { warmthOverlayPaint.color = Color.argb(13, 35, 185, 110); canvas.drawRect(0f, 0f, w, h, warmthOverlayPaint) }
+        }
+
+        // 0b. Zebra alte luci bruciate (>= 246/255) — attivabile toccando l'istogramma!
+        if (showZebras) {
+            val zMask = zebraMask
+            val zw = zebraW
+            val zh = zebraH
+            if (zMask != null && zw > 0 && zh > 0) {
+                val cellW = w / zw.toFloat()
+                val cellH = h / zh.toFloat()
+                for (zy in 0 until zh) {
+                    val rowOff = zy * zw
+                    val y0 = zy * cellH
+                    val y1 = y0 + cellH
+                    for (zx in 0 until zw) {
+                        if (zMask[rowOff + zx] != 0.toByte()) {
+                            val x0 = zx * cellW
+                            val x1 = x0 + cellW
+                            // Tratteggio diagonale 45° pulito stile cinema/mirrorless
+                            canvas.drawLine(x0, y1, x1, y0, zebraPaint)
+                        }
+                    }
+                }
+            }
+        }
+
+        // 0c. Cornice guida 9:16 opzionale per Storie / Reels (ritaglio verticale perfetto!)
+        if (show916Guide) {
+            val cropW = (h * 9f / 16f).coerceAtMost(w)
+            val left916 = (w - cropW) * 0.5f
+            val right916 = left916 + cropW
+            if (left916 > 2f) {
+                canvas.drawRect(0f, 0f, left916, h, guideShadePaint)
+                canvas.drawRect(right916, 0f, w, h, guideShadePaint)
+                canvas.drawLine(left916, 0f, left916, h, guideBorderPaint)
+                canvas.drawLine(right916, 0f, right916, h, guideBorderPaint)
+                canvas.drawText("9:16", left916 + 44f, 44f, focusLabelPaint)
+            }
         }
 
         // 1. Griglia dei terzi
@@ -281,8 +346,13 @@ class ProOverlayView(context: Context) : View(context) {
             val left = right - hw
             val top = 20f
             val bot = top + hh
+            lastHistRect.set(left, top, right, bot)
 
-            canvas.drawRoundRect(RectF(left, top, right, bot), 12f, 12f, histBgPaint)
+            canvas.drawRoundRect(lastHistRect, 12f, 12f, histBgPaint)
+            if (showZebras) {
+                coachStrokePaint.color = Color.parseColor("#EF4444")
+                canvas.drawRoundRect(lastHistRect, 12f, 12f, coachStrokePaint)
+            }
             val pad = 7f
             val innerW = hw - pad * 2f
             val innerH = hh - pad * 2f
@@ -297,8 +367,14 @@ class ProOverlayView(context: Context) : View(context) {
                 }
                 canvas.drawRect(bx, bot - pad - bh, bx + bw + 0.5f, bot - pad, histBarPaint)
             }
-            if (clippedHighlightPct > 2.0f) {
-                canvas.drawText("☀ LUCI ${clippedHighlightPct.toInt()}%", left, bot + 26f, clipPaint)
+            val statusTxt = when {
+                showZebras && clippedHighlightPct > 1.5f -> "🦓 ZEBRA · ${clippedHighlightPct.toInt()}%"
+                showZebras -> "🦓 ZEBRA ON"
+                clippedHighlightPct > 2.0f -> "☀ LUCI ${clippedHighlightPct.toInt()}%"
+                else -> null
+            }
+            if (statusTxt != null) {
+                canvas.drawText(statusTxt, left, bot + 26f, clipPaint)
             }
         }
 

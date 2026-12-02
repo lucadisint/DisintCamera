@@ -493,6 +493,110 @@ std::vector<float> buildSmoothLocalIllum(const std::vector<float> &lum, int w, i
     return out;
 }
 
+// ---------------- ASTRO / VIA LATTEA: ALLINEAMENTO STELLE + SIGMA-CLIPPING + ASINH STRETCH ----------------
+
+struct StarPoint {
+    int x = 0;
+    int y = 0;
+    float flux = 0.0f;
+};
+
+std::vector<StarPoint> detectStarsHalfG(const std::vector<float> &halfG, int hw, int hh) {
+    // Stima veloce del fondo cielo (mediana) e MAD su un sottocampionamento
+    std::vector<float> samp;
+    samp.reserve(4096);
+    for (int y = hh / 10; y < (hh * 9) / 10; y += 16) {
+        for (int x = hw / 10; x < (hw * 9) / 10; x += 16) {
+            samp.push_back(halfG[static_cast<size_t>(y) * hw + x]);
+        }
+    }
+    if (samp.empty()) return {};
+    size_t mid = samp.size() / 2;
+    std::nth_element(samp.begin(), samp.begin() + mid, samp.end());
+    float med = samp[mid];
+    std::vector<float> devs(samp.size());
+    for (size_t i = 0; i < samp.size(); ++i) devs[i] = std::fabs(samp[i] - med);
+    std::nth_element(devs.begin(), devs.begin() + mid, devs.end());
+    float mad = std::max(devs[mid], 0.0015f);
+    float thresh = med + 5.5f * mad;
+
+    // Rileva massimi locali 3x3 sopra soglia (esclude singoli hot pixel richiedendo energia nei 4 vicini!)
+    std::vector<StarPoint> stars;
+    stars.reserve(128);
+    int margin = 12;
+    for (int y = margin; y < hh - margin; ++y) {
+        size_t row = static_cast<size_t>(y) * hw;
+        for (int x = margin; x < hw - margin; ++x) {
+            float c = halfG[row + x];
+            if (c < thresh) continue;
+            float nU = halfG[row - hw + x];
+            float nD = halfG[row + hw + x];
+            float nL = halfG[row + x - 1];
+            float nR = halfG[row + x + 1];
+            if (c < nU || c < nD || c < nL || c < nR) continue;
+            if (c < halfG[row - hw + x - 1] || c < halfG[row - hw + x + 1] ||
+                c < halfG[row + hw + x - 1] || c < halfG[row + hw + x + 1]) continue;
+            // Le stelle vere hanno una piccola PSF ottica sui vicini; gli hot pixel isolati no!
+            float neighAvg = 0.25f * (nU + nD + nL + nR);
+            if (neighAvg < med + 0.75f * mad) continue;
+            stars.push_back({x, y, c - med});
+        }
+    }
+    std::sort(stars.begin(), stars.end(), [](const StarPoint &a, const StarPoint &b) {
+        return a.flux > b.flux;
+    });
+    if (stars.size() > 60) stars.resize(60);
+    return stars;
+}
+
+void estimateStarShiftHalfG(const std::vector<StarPoint> &refStars,
+                            const std::vector<StarPoint> &tgtStars,
+                            int &outDxHalf, int &outDyHalf) {
+    outDxHalf = 0;
+    outDyHalf = 0;
+    if (refStars.size() < 3 || tgtStars.size() < 3) return;
+
+    // Istogramma di voto 2D sugli offset di tutte le coppie di stelle entro +-64 px half (= +-128 px full!)
+    constexpr int MAX_SHIFT = 64;
+    constexpr int SIDE = MAX_SHIFT * 2 + 1;
+    std::vector<int> votes(SIDE * SIDE, 0);
+    for (const auto &rs : refStars) {
+        for (const auto &ts : tgtStars) {
+            int dx = ts.x - rs.x;
+            int dy = ts.y - rs.y;
+            if (std::abs(dx) <= MAX_SHIFT && std::abs(dy) <= MAX_SHIFT) {
+                votes[(dy + MAX_SHIFT) * SIDE + (dx + MAX_SHIFT)]++;
+            }
+        }
+    }
+    int bestVotes = 0;
+    int bestDx = 0, bestDy = 0;
+    for (int dy = -MAX_SHIFT; dy <= MAX_SHIFT; ++dy) {
+        for (int dx = -MAX_SHIFT; dx <= MAX_SHIFT; ++dx) {
+            // Somma finestra 3x3 per tollerare ±1px di deriva rotazionale
+            int v = 0;
+            for (int oy = -1; oy <= 1; ++oy) {
+                int yy = dy + oy + MAX_SHIFT;
+                if (yy < 0 || yy >= SIDE) continue;
+                for (int ox = -1; ox <= 1; ++ox) {
+                    int xx = dx + ox + MAX_SHIFT;
+                    if (xx < 0 || xx >= SIDE) continue;
+                    v += votes[yy * SIDE + xx];
+                }
+            }
+            if (v > bestVotes) {
+                bestVotes = v;
+                bestDx = dx;
+                bestDy = dy;
+            }
+        }
+    }
+    if (bestVotes >= 3) {
+        outDxHalf = bestDx;
+        outDyHalf = bestDy;
+    }
+}
+
 } // namespace
 
 extern "C" {
@@ -827,6 +931,222 @@ Java_it_disint_camera_RawHdrNative_processRawToBitmap(
 
     AndroidBitmap_unlockPixels(env, outBitmap);
     return usedFrames;
+}
+
+JNIEXPORT jint JNICALL
+Java_it_disint_camera_RawHdrNative_processRawAstroToBitmap(
+        JNIEnv *env, jobject thiz, jlong ptr,
+        jfloatArray wbGainsArr,
+        jfloatArray camToSrgbMatArr,
+        jfloat detailStrength,
+        jint colorProfile,
+        jobject outBitmap) {
+    (void) thiz;
+    auto *s = reinterpret_cast<RawSession *>(ptr);
+    if (!s || s->frames.empty()) return 0;
+
+    AndroidBitmapInfo info;
+    if (AndroidBitmap_getInfo(env, outBitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS) return 0;
+    if (static_cast<int>(info.width) != s->w || static_cast<int>(info.height) != s->h) return 0;
+
+    void *pixels = nullptr;
+    if (AndroidBitmap_lockPixels(env, outBitmap, &pixels) != ANDROID_BITMAP_RESULT_SUCCESS) return 0;
+
+    int w = s->w, h = s->h;
+    int hw = w / 2, hh = h / 2;
+    int n = static_cast<int>(s->frames.size());
+
+    // 1. Rileva stelle e allinea ogni frame rispetto al frame 0 (compensa rotazione terrestre + micro-deriva!)
+    std::vector<int> shiftX(n, 0), shiftY(n, 0);
+    if (n > 1) {
+        std::vector<StarPoint> refStars = detectStarsHalfG(s->frames[0].halfG, hw, hh);
+        for (int k = 1; k < n; ++k) {
+            std::vector<StarPoint> tgtStars = detectStarsHalfG(s->frames[k].halfG, hw, hh);
+            int dxh = 0, dyh = 0;
+            estimateStarShiftHalfG(refStars, tgtStars, dxh, dyh);
+            // x2 per passi SEMPRE PARI su Bayer (preserva il pattern CFA!)
+            shiftX[k] = dxh * 2;
+            shiftY[k] = dyh * 2;
+            RLOGI("Astro star align frame #%d: refStars=%zu tgtStars=%zu -> shift=(%d,%d)",
+                  k, refStars.size(), tgtStars.size(), shiftX[k], shiftY[k]);
+        }
+    }
+
+    // 2. Sigma-Clipped Linear Bayer Stack (elimina satelliti, aerei, raggi cosmici e hot pixel!)
+    size_t nPix = static_cast<size_t>(w) * h;
+    std::vector<float> stackedBayer(nPix);
+    if (n == 1) {
+        stackedBayer = s->frames[0].bayer;
+    } else {
+        rawParallelFor(h, [&](int ys, int ye) {
+            float vals[16];
+            for (int y = ys; y < ye; ++y) {
+                size_t row = static_cast<size_t>(y) * w;
+                for (int x = 0; x < w; ++x) {
+                    int cnt = 0;
+                    for (int k = 0; k < n && cnt < 16; ++k) {
+                        int sx = x + shiftX[k];
+                        int sy = y + shiftY[k];
+                        if (sx >= 0 && sx < w && sy >= 0 && sy < h) {
+                            vals[cnt++] = s->frames[k].bayer[static_cast<size_t>(sy) * w + sx];
+                        }
+                    }
+                    if (cnt == 0) {
+                        stackedBayer[row + x] = s->frames[0].bayer[row + x];
+                        continue;
+                    }
+                    if (cnt <= 2) {
+                        float sum = 0.0f;
+                        for (int i = 0; i < cnt; ++i) sum += vals[i];
+                        stackedBayer[row + x] = sum / static_cast<float>(cnt);
+                        continue;
+                    }
+                    // Calcola mediana e MAD per sigma-clipping (rifiuta scie aerei/hot pixel!)
+                    std::sort(vals, vals + cnt);
+                    float med = vals[cnt / 2];
+                    float mad = std::max(0.008f, std::fabs(vals[(cnt * 3) / 4] - vals[cnt / 4]) * 0.75f);
+                    float sum = 0.0f;
+                    int kept = 0;
+                    for (int i = 0; i < cnt; ++i) {
+                        if (std::fabs(vals[i] - med) <= 2.6f * mad) {
+                            sum += vals[i];
+                            kept++;
+                        }
+                    }
+                    stackedBayer[row + x] = (kept > 0) ? (sum / static_cast<float>(kept)) : med;
+                }
+            }
+        });
+    }
+
+    // 3. Demosaicing Malvar 5x5 + WB + Anti-Magenta + CCM ForwardMatrix
+    std::vector<float> linRgb = demosaicMalvar5x5(stackedBayer, w, h, s->cfa);
+
+    float wb[3] = {1.8f, 1.0f, 1.6f};
+    if (wbGainsArr && env->GetArrayLength(wbGainsArr) >= 3) {
+        env->GetFloatArrayRegion(wbGainsArr, 0, 3, wb);
+    }
+    float ccm[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+    if (camToSrgbMatArr && env->GetArrayLength(camToSrgbMatArr) >= 9) {
+        env->GetFloatArrayRegion(camToSrgbMatArr, 0, 9, ccm);
+    }
+    float wbNorm = 1.0f / std::max(0.1f, std::min(wb[0], std::min(wb[1], wb[2])));
+    float nWbR = wb[0] * wbNorm, nWbG = wb[1] * wbNorm, nWbB = wb[2] * wbNorm;
+
+    rawParallelFor(h, [&](int ys, int ye) {
+        for (int y = ys; y < ye; ++y) {
+            size_t row = static_cast<size_t>(y) * w;
+            for (int x = 0; x < w; ++x) {
+                size_t i3 = (row + x) * 3;
+                float rawR = linRgb[i3], rawG = linRgb[i3 + 1], rawB = linRgb[i3 + 2];
+                float cr = rawR * nWbR, cg = rawG * nWbG, cb = rawB * nWbB;
+                float rawMax = std::max(rawR, std::max(rawG, rawB));
+                if (rawMax > 0.90f) {
+                    float sf = rClampf((rawMax - 0.90f) / 0.14f, 0.0f, 1.0f);
+                    float mc = std::max(cr, std::max(cg, cb));
+                    cr = cr * (1.0f - sf) + mc * sf;
+                    cg = cg * (1.0f - sf) + mc * sf;
+                    cb = cb * (1.0f - sf) + mc * sf;
+                }
+                linRgb[i3]     = std::max(0.0f, ccm[0] * cr + ccm[1] * cg + ccm[2] * cb);
+                linRgb[i3 + 1] = std::max(0.0f, ccm[3] * cr + ccm[4] * cg + ccm[5] * cb);
+                linRgb[i3 + 2] = std::max(0.0f, ccm[6] * cr + ccm[7] * cg + ccm[8] * cb);
+            }
+        }
+    });
+
+    // 4. Neutralizzazione fondo cielo (doma inquinamento luminoso arancione preservando colori stelle/Via Lattea!)
+    std::vector<float> skyR, skyG, skyB;
+    skyR.reserve(8192); skyG.reserve(8192); skyB.reserve(8192);
+    for (size_t i = 0; i < nPix; i += 37) {
+        skyR.push_back(linRgb[i * 3]);
+        skyG.push_back(linRgb[i * 3 + 1]);
+        skyB.push_back(linRgb[i * 3 + 2]);
+    }
+    size_t p18 = (skyR.size() * 18) / 100;
+    std::nth_element(skyR.begin(), skyR.begin() + p18, skyR.end());
+    std::nth_element(skyG.begin(), skyG.begin() + p18, skyG.end());
+    std::nth_element(skyB.begin(), skyB.begin() + p18, skyB.end());
+    float bgR = skyR[p18], bgG = skyG[p18], bgB = skyB[p18];
+    float bgMin = std::min(bgR, std::min(bgG, bgB));
+    // Sottrae delicatamente il piedistallo in eccesso (65% dell'inquinamento luminoso) lasciando cielo blu-nero naturale
+    float subR = std::max(0.0f, bgR - bgMin * 0.85f) * 0.65f + bgMin * 0.45f;
+    float subG = std::max(0.0f, bgG - bgMin * 0.85f) * 0.65f + bgMin * 0.45f;
+    float subB = std::max(0.0f, bgB - bgMin * 0.90f) * 0.55f + bgMin * 0.40f;
+
+    // 5. Asinh Astro Stretch (standard PixInsight: fa emergere Via Lattea/nebulose senza gonfiare le stelle!)
+    constexpr float BETA = 12.0f;
+    const float invAsinhBeta = 1.0f / std::asinh(BETA);
+    const float astroGain = 2.6f;
+
+    std::vector<float> srgb(nPix * 3);
+    std::vector<float> srgbY(nPix);
+
+    rawParallelFor(h, [&](int ys, int ye) {
+        for (int y = ys; y < ye; ++y) {
+            size_t row = static_cast<size_t>(y) * w;
+            for (int x = 0; x < w; ++x) {
+                size_t i = row + x;
+                size_t i3 = i * 3;
+                float r = std::max(0.0f, linRgb[i3] - subR) * astroGain;
+                float g = std::max(0.0f, linRgb[i3 + 1] - subG) * astroGain;
+                float b = std::max(0.0f, linRgb[i3 + 2] - subB) * astroGain;
+
+                float lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+                if (lum > 1e-6f) {
+                    float stretched = std::asinh(BETA * lum) * invAsinhBeta;
+                    float sc = stretched / lum;
+                    r = rClampf(r * sc, 0.0f, 1.0f);
+                    g = rClampf(g * sc, 0.0f, 1.0f);
+                    b = rClampf(b * sc, 0.0f, 1.0f);
+                }
+                srgb[i3]     = linearToSrgb(r);
+                srgb[i3 + 1] = linearToSrgb(g);
+                srgb[i3 + 2] = linearToSrgb(b);
+                srgbY[i] = 0.299f * srgb[i3] + 0.587f * srgb[i3 + 1] + 0.114f * srgb[i3 + 2];
+            }
+        }
+    });
+
+    std::vector<float> blurY = blurGray5x5(srgbY, w, h);
+    std::vector<float> coarseY = buildSmoothLocalIllum(srgbY, w, h);
+    auto *dstArgb = static_cast<uint32_t *>(pixels);
+    float effSharp = detailStrength * 0.65f;
+
+    rawParallelFor(h, [&](int ys, int ye) {
+        for (int y = ys; y < ye; ++y) {
+            size_t row = static_cast<size_t>(y) * w;
+            for (int x = 0; x < w; ++x) {
+                size_t i = row + x;
+                size_t i3 = i * 3;
+                float r = srgb[i3], g = srgb[i3 + 1], b = srgb[i3 + 2];
+                if (colorProfile != 0) {
+                    disint_grade::applyProPhotoGrade(r, g, b, blurY[i], coarseY[i], colorProfile);
+                } else {
+                    // Cielo profondo pulito + stelle puntiformi brillanti
+                    float y = 0.299f * r + 0.587f * g + 0.114f * b;
+                    float toe = rClampf((y - 0.015f) / 0.985f, 0.0f, 1.0f);
+                    if (y > 1e-4f) {
+                        float sc = toe / y;
+                        r *= sc; g *= sc; b *= sc;
+                    }
+                }
+                if (effSharp > 0.02f) {
+                    float dy = srgbY[i] - blurY[i];
+                    float mask = rClampf((std::fabs(dy) - 0.018f) * 24.0f, 0.0f, 1.0f);
+                    float d = rClampf(dy * effSharp * mask, -0.12f, 0.12f);
+                    r = rClampf(r + d, 0.0f, 1.0f);
+                    g = rClampf(g + d, 0.0f, 1.0f);
+                    b = rClampf(b + d, 0.0f, 1.0f);
+                }
+                dstArgb[i] = (0xFFu << 24) | (static_cast<uint32_t>(rClampU8(b * 255.0f)) << 16) |
+                             (static_cast<uint32_t>(rClampU8(g * 255.0f)) << 8) | static_cast<uint32_t>(rClampU8(r * 255.0f));
+            }
+        }
+    });
+
+    AndroidBitmap_unlockPixels(env, outBitmap);
+    return n;
 }
 
 JNIEXPORT void JNICALL

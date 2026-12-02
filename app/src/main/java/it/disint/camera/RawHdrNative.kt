@@ -39,5 +39,14 @@ object RawHdrNative {
         outBitmap: Bitmap
     ): Int
 
+    external fun processRawAstroToBitmap(
+        sessionPtr: Long,
+        wbGains: FloatArray,
+        camToSrgbMat: FloatArray,
+        detailStrength: Float,
+        colorProfile: Int,
+        outBitmap: Bitmap
+    ): Int
+
     external fun releaseRawSession(sessionPtr: Long)
 }
