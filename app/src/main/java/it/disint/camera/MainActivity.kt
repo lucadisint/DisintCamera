@@ -444,7 +444,10 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             layoutParams = LinearLayout.LayoutParams(dp(54), dp(54))
             setOnClickListener {
                 val u = lastSavedUri ?: return@setOnClickListener
-                PhotoReviewDialog(this@MainActivity, u, scope).show()
+                PhotoReviewDialog(this@MainActivity, u, scope) { newLatest ->
+                    lastSavedUri = newLatest
+                    refreshLatestThumbnail()
+                }.show()
             }
         }
 
@@ -1065,6 +1068,22 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         accelSensor?.let { sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_UI) }
         gyroSensor?.let { sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME) }
         startCameraIfReady()
+        refreshLatestThumbnail()
+    }
+
+    private fun refreshLatestThumbnail() {
+        scope.launch {
+            val latest = withContext(Dispatchers.IO) {
+                PhotoReviewDialog.queryDisintCameraPhotos(this@MainActivity).firstOrNull()
+            }
+            if (latest != null) {
+                lastSavedUri = latest
+                val bmp = withContext(Dispatchers.IO) { PhotoReviewDialog.loadThumbnailSafe(this@MainActivity, latest) }
+                if (bmp != null) thumbView.setImageBitmap(bmp)
+            } else {
+                thumbView.setImageDrawable(null)
+            }
+        }
     }
 
     private fun showHardwareDiagnostics() {

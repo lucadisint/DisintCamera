@@ -11,8 +11,8 @@ android {
         applicationId = "it.disint.camera"
         minSdk = 26
         targetSdk = 36
-        versionCode = 13
-        versionName = "3.4.0"
+        versionCode = 14
+        versionName = "3.4.1"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
