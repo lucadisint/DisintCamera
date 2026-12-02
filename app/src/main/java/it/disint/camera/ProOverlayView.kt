@@ -7,16 +7,29 @@ import kotlin.math.abs
 import kotlin.math.hypot
 
 class ProOverlayView(context: Context) : View(context) {
-    var showGrid: Boolean = true
+    // 0=Off, 1=Griglia 3x3, 2=Spirale Aurea ↘, 3=Spirale Aurea ↙, 4=Spirale Aurea ↖, 5=Spirale Aurea ↗
+    var gridMode: Int = 1
     var showLevel: Boolean = true
     var showHistogram: Boolean = true
     var showBestShotCoach: Boolean = true
-    var colorProfilePreview: Int = 0 // 0=Neutro, 1=Tramonto, 2=Caldo+, 3=Mare, 4=Montagna
+    var colorProfilePreview: Int = 0 // 0=Neutro, 1=Tramonto, 2=Alba, 3=Mare, 4=Montagna
     var isTripodActive: Boolean = false
     var showZebras: Boolean = false
     var show916Guide: Boolean = false
 
     private val warmthOverlayPaint = Paint()
+    private val goldenSpiralPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(205, 251, 191, 36)
+        style = Paint.Style.STROKE
+        strokeWidth = 3.2f
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val goldenGridPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(65, 251, 191, 36)
+        style = Paint.Style.STROKE
+        strokeWidth = 1.4f
+    }
+    private val lastRotateSpiralRect = RectF()
     private val zebraPaint = Paint().apply {
         color = Color.argb(175, 239, 68, 68)
         strokeWidth = 3f
@@ -38,6 +51,12 @@ class ProOverlayView(context: Context) : View(context) {
         if (lastHistRect.isEmpty) return false
         return x >= lastHistRect.left - 24f && x <= lastHistRect.right + 24f &&
                y >= lastHistRect.top - 24f && y <= lastHistRect.bottom + 36f
+    }
+
+    fun isInsideRotateSpiralBtn(x: Float, y: Float): Boolean {
+        if (gridMode < 2 || lastRotateSpiralRect.isEmpty) return false
+        return x >= lastRotateSpiralRect.left - 24f && x <= lastRotateSpiralRect.right + 24f &&
+               y >= lastRotateSpiralRect.top - 24f && y <= lastRotateSpiralRect.bottom + 24f
     }
 
     private var rollDeg: Float = 0f
@@ -182,10 +201,10 @@ class ProOverlayView(context: Context) : View(context) {
         val h = height.toFloat()
         if (w <= 0f || h <= 0f) return
 
-        // 0. Anteprima live delicata del profilo colore (Tramonto / Caldo+ / Mare / Montagna) sul mirino
+        // 0. Anteprima live delicata del profilo colore (Tramonto / Alba / Mare / Montagna) sul mirino
         when (colorProfilePreview) {
-            1 -> { warmthOverlayPaint.color = Color.argb(14, 255, 145, 50); canvas.drawRect(0f, 0f, w, h, warmthOverlayPaint) }
-            2 -> { warmthOverlayPaint.color = Color.argb(26, 255, 130, 40); canvas.drawRect(0f, 0f, w, h, warmthOverlayPaint) }
+            1 -> { warmthOverlayPaint.color = Color.argb(15, 255, 145, 45); canvas.drawRect(0f, 0f, w, h, warmthOverlayPaint) }
+            2 -> { warmthOverlayPaint.color = Color.argb(16, 255, 150, 175); canvas.drawRect(0f, 0f, w, h, warmthOverlayPaint) }
             3 -> { warmthOverlayPaint.color = Color.argb(15, 20, 175, 240); canvas.drawRect(0f, 0f, w, h, warmthOverlayPaint) }
             4 -> { warmthOverlayPaint.color = Color.argb(13, 35, 185, 110); canvas.drawRect(0f, 0f, w, h, warmthOverlayPaint) }
         }
@@ -228,12 +247,29 @@ class ProOverlayView(context: Context) : View(context) {
             }
         }
 
-        // 1. Griglia dei terzi
-        if (showGrid) {
+        // 1. Griglia dei terzi OPPURE Spirale Aurea di Fibonacci ruotabile (4 orientamenti!)
+        if (gridMode == 1) {
+            lastRotateSpiralRect.setEmpty()
             canvas.drawLine(w / 3f, 0f, w / 3f, h, gridPaint)
             canvas.drawLine(w * 2f / 3f, 0f, w * 2f / 3f, h, gridPaint)
             canvas.drawLine(0f, h / 3f, w, h / 3f, gridPaint)
             canvas.drawLine(0f, h * 2f / 3f, w, h * 2f / 3f, gridPaint)
+        } else if (gridMode in 2..5) {
+            drawGoldenSpiral(canvas, w, h, gridMode - 2)
+            // Pulsante rapido "↻ Gira" in basso a destra sul mirino per ruotare la spirale con 1 tocco!
+            val btnLabel = "↻ Gira"
+            val tw = focusLabelPaint.measureText(btnLabel)
+            val bw = tw + 34f
+            val bh = 44f
+            val right = w - 20f
+            val bottom = h - 20f
+            lastRotateSpiralRect.set(right - bw, bottom - bh, right, bottom)
+            canvas.drawRoundRect(lastRotateSpiralRect, 22f, 22f, histBgPaint)
+            coachStrokePaint.color = Color.parseColor("#FBBF24")
+            canvas.drawRoundRect(lastRotateSpiralRect, 22f, 22f, coachStrokePaint)
+            canvas.drawText(btnLabel, lastRotateSpiralRect.centerX(), lastRotateSpiralRect.centerY() + 8f, focusLabelPaint)
+        } else {
+            lastRotateSpiralRect.setEmpty()
         }
 
         // 2. Livella orizzonte giroscopica al centro (ruota correttamente anche in orizzontale 90°/270°!)
@@ -306,7 +342,7 @@ class ProOverlayView(context: Context) : View(context) {
             val orientTag = if (isLandscape) " ▭" else ""
             val title = "${bs.scene.icon} ${bs.scene.label}$orientTag  ·  ${bs.qualityScore}%"
             val warmthTxt = when (bs.recommendedWarmth) {
-                0 -> "Neutro"; 1 -> "Tram."; 2 -> "Caldo+"; 3 -> "Mare"; else -> "Mont."
+                0 -> "Neutro"; 1 -> "Tram."; 2 -> "Alba"; 3 -> "Mare"; else -> "Mont."
             }
             val detailTxt = when (bs.recommendedDetail) { 0 -> "Morb."; 2 -> "Ultra"; else -> "Nitido" }
             val evTxt = if (abs(bs.recommendedEv) > 0.05f) String.format(" · EV%+.1f", bs.recommendedEv) else ""
@@ -411,5 +447,70 @@ class ProOverlayView(context: Context) : View(context) {
             canvas.drawText(label, cx, cy + 8f, focusLabelPaint)
             focusLabelPaint.color = oldColor
         }
+    }
+
+    /**
+     * Disegna la vera Spirale Aurea di Fibonacci (suddivisione ricorsiva phi = 1.618034 su 8 livelli,
+     * continuità C1 su ogni arco) ruotabile/specchiabile nei 4 quadranti (0=↘, 1=↙, 2=↖, 3=↗).
+     */
+    private fun drawGoldenSpiral(canvas: Canvas, w: Float, h: Float, orientation: Int) {
+        val invPhi = 0.61803399f
+        canvas.save()
+        val cx = w * 0.5f
+        val cy = h * 0.5f
+        when (orientation and 3) {
+            1 -> canvas.scale(-1f, 1f, cx, cy)
+            2 -> canvas.scale(-1f, -1f, cx, cy)
+            3 -> canvas.scale(1f, -1f, cx, cy)
+        }
+
+        var l = 0f
+        var t = 0f
+        var r = w
+        var b = h
+        val oval = RectF()
+
+        for (step in 0 until 8) {
+            val bw = r - l
+            val bh = b - t
+            if (bw < 3f || bh < 3f) break
+            when (step and 3) {
+                0 -> {
+                    val ySplit = t + bh * invPhi
+                    val ry = ySplit - t
+                    canvas.drawLine(l, ySplit, r, ySplit, goldenGridPaint)
+                    oval.set(l - bw, t, r, ySplit + ry)
+                    canvas.drawArc(oval, 270f, 90f, false, goldenSpiralPaint)
+                    t = ySplit
+                }
+                1 -> {
+                    val xSplit = r - bw * invPhi
+                    val rx = r - xSplit
+                    canvas.drawLine(xSplit, t, xSplit, b, goldenGridPaint)
+                    oval.set(xSplit - rx, t - bh, r, b)
+                    canvas.drawArc(oval, 0f, 90f, false, goldenSpiralPaint)
+                    r = xSplit
+                }
+                2 -> {
+                    val ySplit = b - bh * invPhi
+                    val ry = b - ySplit
+                    canvas.drawLine(l, ySplit, r, ySplit, goldenGridPaint)
+                    oval.set(l, ySplit - ry, r + bw, b)
+                    canvas.drawArc(oval, 90f, 90f, false, goldenSpiralPaint)
+                    b = ySplit
+                }
+                else -> {
+                    val xSplit = l + bw * invPhi
+                    val rx = xSplit - l
+                    canvas.drawLine(xSplit, t, xSplit, b, goldenGridPaint)
+                    oval.set(l, t, xSplit + rx, b + bh)
+                    canvas.drawArc(oval, 180f, 90f, false, goldenSpiralPaint)
+                    l = xSplit
+                }
+            }
+        }
+        // Punto focale aureo finale (dove posizionare il soggetto!)
+        canvas.drawCircle((l + r) * 0.5f, (t + b) * 0.5f, 7f, goldenSpiralPaint)
+        canvas.restore()
     }
 }

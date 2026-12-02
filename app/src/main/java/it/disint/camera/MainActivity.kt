@@ -48,6 +48,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private lateinit var evLabel: TextView
     private lateinit var evSeek: SeekBar
     private lateinit var zoomRow: LinearLayout
+    private lateinit var subModeTray: LinearLayout
     private lateinit var modeRow: LinearLayout
     private lateinit var timerBtn: TextView
     private lateinit var gridBtn: TextView
@@ -67,14 +68,17 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private var manualStyleOverride: Boolean = false
     private var manualEvOverride: Boolean = false
     private var selectedMode: CaptureMode = CaptureMode.HDR3
+    private var lastHdrMode: CaptureMode = CaptureMode.HDR3
+    private var openTray: Int = 0 // 0=chiuso, 1=HDR(3/5), 2=ALTRO(Notte/Luna/ND/Stelle/Focus)
     private var timerSeconds: Int = 0 // 0, 2, 5
-    private var warmthLevel: Int = 1 // 0=Neutro, 1=Tramonto, 2=Caldo+, 3=Mare, 4=Montagna
-    private var detailLevel: Int = 1 // 0=Morbido, 1=Nitido, 2=Ultra
+    private var warmthLevel: Int = 1 // 0=Neutro, 1=Tramonto, 2=Alba, 3=Mare, 4=Montagna
+    private var detailLevel: Int = 2 // DEFAULT: 2=Ultra! (0=Morbido, 1=Nitido, 2=Ultra)
     private var saveBrackets: Boolean = false
-    private var geotagEnabled: Boolean = true
-    private var showGridPref: Boolean = true
+    private var geotagEnabled: Boolean = true // DEFAULT: GPS sempre attivo all'avvio!
+    private var gridModePref: Int = 1 // 0=Off, 1=Grid 3x3, 2..5=Spirale Aurea (4 rotazioni)
     private var showZebrasPref: Boolean = false
     private var show916Pref: Boolean = false
+    private var gpsPromptedThisLaunch: Boolean = false
     private var lastSavedUri: Uri? = null
     private var isShooting: Boolean = false
     private var deviceOrientationDeg: Int = 0
@@ -107,28 +111,37 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
     private fun loadPrefs() {
         val p = getSharedPreferences("disint_camera_prefs", Context.MODE_PRIVATE)
+        val schema = p.getInt("prefsSchema", 1)
         isAutoBestMode = p.getBoolean("isAutoBestMode", true)
         val modeName = p.getString("selectedMode", CaptureMode.HDR3.name) ?: CaptureMode.HDR3.name
         selectedMode = CaptureMode.values().firstOrNull { it.name == modeName } ?: CaptureMode.HDR3
+        lastHdrMode = if (selectedMode == CaptureMode.HDR5) CaptureMode.HDR5 else CaptureMode.HDR3
         timerSeconds = p.getInt("timerSeconds", 0).let { if (it in listOf(0, 2, 5)) it else 0 }
         warmthLevel = p.getInt("warmthLevel", 1).coerceIn(0, 4)
-        detailLevel = p.getInt("detailLevel", 1).coerceIn(0, 2)
+        // Migrazione pulita v3.4: imposta default Ultra (2) e GPS attivo (true)!
+        detailLevel = if (schema < 2) 2 else p.getInt("detailLevel", 2).coerceIn(0, 2)
         saveBrackets = p.getBoolean("saveBrackets", false)
-        showGridPref = p.getBoolean("showGrid", true)
+        gridModePref = if (p.contains("gridMode")) p.getInt("gridMode", 1).coerceIn(0, 5)
+                       else if (p.getBoolean("showGrid", true)) 1 else 0
         showZebrasPref = p.getBoolean("showZebras", false)
         show916Pref = p.getBoolean("show916Guide", false)
-        geotagEnabled = p.getBoolean("geotagEnabled", true)
+        // GPS sempre attivo di default all'avvio dell'app!
+        geotagEnabled = true
+        if (schema < 2) {
+            p.edit().putInt("prefsSchema", 2).putInt("detailLevel", 2).putBoolean("geotagEnabled", true).apply()
+        }
     }
 
     private fun savePrefs() {
         getSharedPreferences("disint_camera_prefs", Context.MODE_PRIVATE).edit()
+            .putInt("prefsSchema", 2)
             .putBoolean("isAutoBestMode", isAutoBestMode)
             .putString("selectedMode", selectedMode.name)
             .putInt("timerSeconds", timerSeconds)
             .putInt("warmthLevel", warmthLevel)
             .putInt("detailLevel", detailLevel)
             .putBoolean("saveBrackets", saveBrackets)
-            .putBoolean("showGrid", showGridPref)
+            .putInt("gridMode", gridModePref)
             .putBoolean("showZebras", showZebrasPref)
             .putBoolean("show916Guide", show916Pref)
             .putBoolean("geotagEnabled", geotagEnabled)
@@ -171,22 +184,31 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             savePrefs()
             refreshTopChips()
         }
-        gridBtn = makeTopChip("⊞ Griglia") {
-            showGridPref = !showGridPref
-            overlayView.showGrid = showGridPref
+        gridBtn = makeTopChip("⊞ Grid") {
+            gridModePref = (gridModePref + 1) % 6
+            overlayView.gridMode = gridModePref
             overlayView.invalidate()
             savePrefs()
             refreshTopChips()
+            val msg = when (gridModePref) {
+                0 -> "Guide composizione disattivate"
+                1 -> "⊞ Griglia dei terzi attiva"
+                2 -> "🌀 Spirale Aurea (↘) — tocca '↻ Gira' sul mirino per ruotarla"
+                3 -> "🌀 Spirale Aurea ruotata (↙)"
+                4 -> "🌀 Spirale Aurea ruotata (↖)"
+                else -> "🌀 Spirale Aurea ruotata (↗)"
+            }
+            showBanner(msg, autoHideMs = 2400L)
         }
-        warmthBtn = makeTopChip("🌅 Tram.") {
+        warmthBtn = makeTopChip("🌇 Tram.") {
             manualStyleOverride = true
             warmthLevel = (warmthLevel + 1) % 5
             savePrefs()
             refreshTopChips()
             val msg = when (warmthLevel) {
-                0 -> "Colore Neutro: toni fedeli naturali"
-                1 -> "🌅 Tramonto: toni dorati caldi per albe e tramonti"
-                2 -> "🔥 Caldo+: oro e rossi intensi per cieli drammatici"
+                0 -> "☀ Neutro: toni fedeli naturali"
+                1 -> "🌇 Tramonto: oro/ambra caldi sulle luci e ombre pulite"
+                2 -> "🌅 Alba: rosa-pesca dorato delicato sulle luci e ombre azzurro mattino"
                 3 -> "🌊 Mare (CPL): abbatte riflessi sull'acqua, azzurri e turchesi limpidi"
                 else -> "⛰ Montagna (Dehaze): taglia foschia lontana, verdi alpini e rocce nitide"
             }
@@ -388,18 +410,27 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         evRow.addView(evSeek)
         bottomPanel.addView(evRow)
 
-        // Riga Modalità scorrevole orizzontalmente (★ AUTO | HDR 3 | HDR 5 | NOTTE | 🌙 LUNA | 🌊 ND | 🌌 STELLE | 🔍 FOCUS | PRO)
-        val modeScroll = HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false
+        // Pannello a comparsa sopra la barra modalità (scelta HDR 3 / HDR 5 oppure menu ✨ ALTRO)
+        subModeTray = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            visibility = View.GONE
+            background = pillBg("#0F172A", "#334155", 16)
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(8)
+            }
+        }
+        bottomPanel.addView(subModeTray)
+
+        // Riga Modalità fissa a 4 pulsanti in ordine esatto: ★ AUTO | PRO | HDR ▾ | ✨ ALTRO ▾
+        modeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 bottomMargin = dp(10)
             }
         }
-        modeRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-        }
-        modeScroll.addView(modeRow)
-        bottomPanel.addView(modeScroll)
+        bottomPanel.addView(modeRow)
 
         // Riga Scatto (Miniatura Revisione 1:1 | Scatto Pro | Blocco AE/AF)
         val shutterRow = LinearLayout(this).apply {
@@ -483,13 +514,28 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         )
 
         cameraController.geotagEnabled = geotagEnabled
-        overlayView.showGrid = showGridPref
+        overlayView.gridMode = gridModePref
         overlayView.showZebras = showZebrasPref
         overlayView.show916Guide = show916Pref
         overlayView.showBestShotCoach = isAutoBestMode
 
         overlayView.setOnTouchListener { v, event ->
             if (event.action == MotionEvent.ACTION_DOWN) {
+                // Chiude eventuale sottomenu HDR/ALTRO aperto toccando il mirino
+                if (openTray != 0) {
+                    openTray = 0
+                    refreshSubModeTray()
+                }
+                // Toccando "↻ Gira" sulla Spirale Aurea la ruota subito nei 4 quadranti!
+                if (overlayView.isInsideRotateSpiralBtn(event.x, event.y)) {
+                    gridModePref = 2 + ((gridModePref - 2 + 1) % 4)
+                    overlayView.gridMode = gridModePref
+                    overlayView.invalidate()
+                    savePrefs()
+                    refreshTopChips()
+                    overlayView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    return@setOnTouchListener true
+                }
                 // Toccando l'istogramma in alto a destra si attiva/disattiva la Zebra alte luci!
                 if (overlayView.isInsideHistogram(event.x, event.y)) {
                     showZebrasPref = !showZebrasPref
@@ -530,6 +576,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             camPermLauncher.launch(Manifest.permission.CAMERA)
             return
+        }
+        // GPS attivo di default all'avvio: chiede il permesso posizione una volta sola se manca!
+        if (geotagEnabled && !hasLocationPermission() && !gpsPromptedThisLaunch) {
+            gpsPromptedThisLaunch = true
+            locPermLauncher.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION))
         }
         if (textureView.isAvailable) {
             cameraController.openCamera()
@@ -580,10 +631,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 warmthLevel = a.recommendedWarmth
                 chipsChanged = true
             }
-            if (detailLevel != a.recommendedDetail) {
-                detailLevel = a.recommendedDetail
-                chipsChanged = true
-            }
+            // Mantiene il dettaglio preferito dall'utente (Ultra di default) senza abbassarlo automaticamente!
         }
         if (chipsChanged) refreshTopChips()
 
@@ -614,6 +662,10 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
     private fun triggerCapture() {
         if (isShooting) return
+        if (openTray != 0) {
+            openTray = 0
+            refreshSubModeTray()
+        }
         isShooting = true
         shutterBtn.isEnabled = false
 
@@ -668,13 +720,20 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         timerBtn.text = if (timerSeconds == 0) "⏱ 0s" else "⏱ ${timerSeconds}s"
         styleTopChip(timerBtn, timerSeconds > 0)
 
-        gridBtn.text = if (overlayView.showGrid) "⊞ Grid" else "⊞ Off"
-        styleTopChip(gridBtn, overlayView.showGrid)
+        gridBtn.text = when (gridModePref) {
+            0 -> "⊞ Off"
+            1 -> "⊞ Grid"
+            2 -> "🌀 Aurea↘"
+            3 -> "🌀 Aurea↙"
+            4 -> "🌀 Aurea↖"
+            else -> "🌀 Aurea↗"
+        }
+        styleTopChip(gridBtn, gridModePref > 0)
 
         warmthBtn.text = when (warmthLevel) {
             0 -> "☀ Neutro"
-            1 -> "🌅 Tram."
-            2 -> "🔥 Caldo+"
+            1 -> "🌇 Tram."
+            2 -> "🌅 Alba"
             3 -> "🌊 Mare"
             else -> "⛰ Mont."
         }
@@ -740,96 +799,207 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
     }
 
+    private fun isOtherMode(m: CaptureMode): Boolean =
+        m == CaptureMode.NIGHT || m == CaptureMode.MOON || m == CaptureMode.ND_FILTER ||
+        m == CaptureMode.ASTRO || m == CaptureMode.FOCUS_STACK
+
+    private fun refreshSubModeTray() {
+        subModeTray.removeAllViews()
+        if (openTray == 0) {
+            subModeTray.visibility = View.GONE
+            return
+        }
+        subModeTray.visibility = View.VISIBLE
+
+        if (openTray == 1) {
+            // Sottomenu HDR: scelta immediata tra HDR 3 (6x) e HDR 5 (8x)
+            val hdrItems = listOf(
+                Triple(CaptureMode.HDR3, "HDR 3 · 6×", "Bilanciato e veloce (ISO max 320)"),
+                Triple(CaptureMode.HDR5, "HDR 5 · 8×", "Controluce estremo (ISO max 400)")
+            )
+            for ((m, title, desc) in hdrItems) {
+                val active = !isAutoBestMode && selectedMode == m
+                subModeTray.addView(TextView(this).apply {
+                    text = title
+                    gravity = Gravity.CENTER
+                    textSize = 12f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(if (active) Color.parseColor("#052E16") else Color.parseColor("#E2E8F0"))
+                    background = if (active) pillBg("#34D399", "#34D399", 14) else pillBg("#1E293B", "#475569", 14)
+                    setPadding(dp(12), dp(9), dp(12), dp(9))
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        setMargins(dp(4), 0, dp(4), 0)
+                    }
+                    setOnClickListener {
+                        isAutoBestMode = false
+                        selectedMode = m
+                        lastHdrMode = m
+                        openTray = 0
+                        overlayView.showBestShotCoach = false
+                        overlayView.invalidate()
+                        updateShutterRing(isPerfect = false)
+                        savePrefs()
+                        refreshSubModeTray()
+                        refreshModeRow()
+                        showBanner("$title: $desc", autoHideMs = 2600L)
+                    }
+                })
+            }
+        } else if (openTray == 2) {
+            // Sottomenu ✨ ALTRO: tutti gli effetti speciali (NOTTE, LUNA, ND, STELLE, FOCUS)
+            val otherItems = listOf(
+                Triple(CaptureMode.NIGHT, "🌙 NOTTE", "RAW12 8× Notte (ISO max 500)"),
+                Triple(CaptureMode.MOON, "🌕 LUNA", "Luna nitida + Città illuminata"),
+                Triple(CaptureMode.ND_FILTER, "🌊 ND", "Acqua Seta / Scie luminose"),
+                Triple(CaptureMode.ASTRO, "🌌 STELLE", "Via Lattea 6× RAW 4s"),
+                Triple(CaptureMode.FOCUS_STACK, "🔍 FOCUS", "Focus Stacking 7 piani")
+            )
+            for ((m, title, desc) in otherItems) {
+                val active = !isAutoBestMode && selectedMode == m
+                subModeTray.addView(TextView(this).apply {
+                    text = title
+                    gravity = Gravity.CENTER
+                    textSize = 10.5f
+                    maxLines = 1
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(if (active) Color.parseColor("#0A101D") else Color.parseColor("#BFDBFE"))
+                    background = if (active) pillBg("#60A5FA", "#60A5FA", 14) else pillBg("#0F1D33", "#2563EB", 14)
+                    setPadding(dp(4), dp(8), dp(4), dp(8))
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        setMargins(dp(2), 0, dp(2), 0)
+                    }
+                    setOnClickListener {
+                        isAutoBestMode = false
+                        selectedMode = m
+                        openTray = 0
+                        overlayView.showBestShotCoach = false
+                        overlayView.invalidate()
+                        updateShutterRing(isPerfect = false)
+                        savePrefs()
+                        refreshSubModeTray()
+                        refreshModeRow()
+                        showBanner("$title: $desc", autoHideMs = 2800L)
+                    }
+                })
+            }
+        }
+    }
+
     private fun refreshModeRow() {
         modeRow.removeAllViews()
 
-        // 1. Modalità intelligente "★ AUTO" (Scatto Migliore)
-        modeRow.addView(TextView(this).apply {
-            text = "★ AUTO"
+        fun makeModePill(
+            label: String,
+            active: Boolean,
+            activeBg: String,
+            activeTxt: String,
+            idleBg: String,
+            idleStroke: String,
+            idleTxt: String,
+            onClick: () -> Unit
+        ): TextView = TextView(this).apply {
+            text = label
             gravity = Gravity.CENTER
-            textSize = 11f
+            textSize = 11.5f
             maxLines = 1
             typeface = Typeface.DEFAULT_BOLD
-            setTextColor(if (isAutoBestMode) Color.parseColor("#0A101D") else Color.parseColor("#FBBF24"))
-            background = if (isAutoBestMode) pillBg("#FBBF24", "#FBBF24", 16) else pillBg("#1C1A10", "#6B5314", 16)
-            setPadding(dp(11), dp(7), dp(11), dp(7))
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            setTextColor(Color.parseColor(if (active) activeTxt else idleTxt))
+            background = if (active) pillBg(activeBg, activeBg, 16) else pillBg(idleBg, idleStroke, 16)
+            setPadding(dp(4), dp(8), dp(4), dp(8))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                 setMargins(dp(3), 0, dp(3), 0)
             }
-            setOnClickListener {
-                isAutoBestMode = true
-                manualStyleOverride = false
-                manualEvOverride = false
-                overlayView.showBestShotCoach = true
-                overlayView.invalidate()
-                shutterBtn.text = "★\n${selectedMode.label}"
-                updateShutterRing(isPerfect = false)
-                savePrefs()
-                refreshModeRow()
-                showBanner("★ Scatto Migliore attivo: guida l'inquadratura e imposta automaticamente la qualità ottimale", autoHideMs = 3000L)
-            }
-        })
-
-        // 2. Modalità manuali e creative (HDR 3 | HDR 5 | NOTTE | 🌙 LUNA | 🌊 ND | 🌌 STELLE | 🔍 FOCUS | PRO)
-        CaptureMode.values().forEach { m ->
-            val active = !isAutoBestMode && m == selectedMode
-            val chipLabel = when (m) {
-                CaptureMode.MOON -> "🌙 LUNA"
-                CaptureMode.ND_FILTER -> "🌊 ND"
-                CaptureMode.ASTRO -> "🌌 STELLE"
-                CaptureMode.FOCUS_STACK -> "🔍 FOCUS"
-                else -> m.label
-            }
-            val isCreative = (m == CaptureMode.MOON || m == CaptureMode.ND_FILTER || m == CaptureMode.ASTRO || m == CaptureMode.FOCUS_STACK)
-            modeRow.addView(TextView(this).apply {
-                text = chipLabel
-                gravity = Gravity.CENTER
-                textSize = 11f
-                maxLines = 1
-                typeface = Typeface.DEFAULT_BOLD
-                setTextColor(
-                    when {
-                        active && isCreative -> Color.parseColor("#0A101D")
-                        active -> Color.parseColor("#052E16")
-                        isCreative -> Color.parseColor("#93C5FD")
-                        else -> Color.parseColor("#CBD5E1")
-                    }
-                )
-                background = when {
-                    active && isCreative -> pillBg("#60A5FA", "#60A5FA", 16)
-                    active -> pillBg("#34D399", "#34D399", 16)
-                    isCreative -> pillBg("#0F1D33", "#2563EB", 16)
-                    else -> pillBg("#141C2E", "#26334D", 16)
-                }
-                setPadding(dp(10), dp(7), dp(10), dp(7))
-                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    setMargins(dp(3), 0, dp(3), 0)
-                }
-                setOnClickListener {
-                    isAutoBestMode = false
-                    selectedMode = m
-                    overlayView.showBestShotCoach = false
-                    overlayView.invalidate()
-                    shutterBtn.text = when (m) {
-                        CaptureMode.MOON -> "🌙\nLUNA"
-                        CaptureMode.ND_FILTER -> "🌊\nND"
-                        CaptureMode.ASTRO -> "🌌\nSTELLE"
-                        CaptureMode.FOCUS_STACK -> "🔍\nFOCUS"
-                        else -> m.label
-                    }
-                    updateShutterRing(isPerfect = false)
-                    savePrefs()
-                    refreshModeRow()
-                    showBanner("$chipLabel: ${m.desc}", autoHideMs = 2800L)
-                }
-            })
+            setOnClickListener { onClick() }
         }
 
-        if (isAutoBestMode) {
-            shutterBtn.text = "★\n${selectedMode.label}"
+        // 1. ★ AUTO
+        modeRow.addView(makeModePill(
+            label = "★ AUTO",
+            active = isAutoBestMode,
+            activeBg = "#FBBF24", activeTxt = "#0A101D",
+            idleBg = "#1C1A10", idleStroke = "#6B5314", idleTxt = "#FBBF24"
+        ) {
+            isAutoBestMode = true
+            openTray = 0
+            manualStyleOverride = false
+            manualEvOverride = false
+            overlayView.showBestShotCoach = true
+            overlayView.invalidate()
+            updateShutterRing(isPerfect = false)
+            savePrefs()
+            refreshSubModeTray()
+            refreshModeRow()
+            showBanner("★ AUTO attivo: guida l'inquadratura e imposta automaticamente la qualità ottimale", autoHideMs = 2800L)
+        })
+
+        // 2. PRO
+        val proActive = !isAutoBestMode && selectedMode == CaptureMode.PRO
+        modeRow.addView(makeModePill(
+            label = "PRO",
+            active = proActive,
+            activeBg = "#34D399", activeTxt = "#052E16",
+            idleBg = "#141C2E", idleStroke = "#26334D", idleTxt = "#CBD5E1"
+        ) {
+            isAutoBestMode = false
+            selectedMode = CaptureMode.PRO
+            openTray = 0
+            overlayView.showBestShotCoach = false
+            overlayView.invalidate()
+            updateShutterRing(isPerfect = false)
+            savePrefs()
+            refreshSubModeTray()
+            refreshModeRow()
+            showBanner("PRO: AI di giorno / RAW12 ISO max 320 in luce bassa", autoHideMs = 2600L)
+        })
+
+        // 3. HDR (andandoci/toccandolo compare la scelta tra HDR 3 e HDR 5!)
+        val hdrActive = !isAutoBestMode && (selectedMode == CaptureMode.HDR3 || selectedMode == CaptureMode.HDR5)
+        val hdrBtnLabel = if (hdrActive) "${selectedMode.label} ▾" else "HDR ▾"
+        modeRow.addView(makeModePill(
+            label = hdrBtnLabel,
+            active = hdrActive || openTray == 1,
+            activeBg = "#34D399", activeTxt = "#052E16",
+            idleBg = "#141C2E", idleStroke = "#26334D", idleTxt = "#CBD5E1"
+        ) {
+            isAutoBestMode = false
+            if (selectedMode != CaptureMode.HDR3 && selectedMode != CaptureMode.HDR5) {
+                selectedMode = lastHdrMode
+            }
+            openTray = if (openTray == 1) 0 else 1
+            overlayView.showBestShotCoach = false
+            overlayView.invalidate()
+            updateShutterRing(isPerfect = false)
+            savePrefs()
+            refreshSubModeTray()
+            refreshModeRow()
+        })
+
+        // 4. ✨ ALTRO (tutti gli effetti speciali: Notte, Luna, ND, Stelle, Focus Stack)
+        val otherActive = !isAutoBestMode && isOtherMode(selectedMode)
+        val otherBtnLabel = when {
+            otherActive && selectedMode == CaptureMode.NIGHT -> "🌙 NOTTE ▾"
+            otherActive && selectedMode == CaptureMode.MOON -> "🌕 LUNA ▾"
+            otherActive && selectedMode == CaptureMode.ND_FILTER -> "🌊 ND ▾"
+            otherActive && selectedMode == CaptureMode.ASTRO -> "🌌 STELLE ▾"
+            otherActive && selectedMode == CaptureMode.FOCUS_STACK -> "🔍 FOCUS ▾"
+            else -> "✨ ALTRO ▾"
+        }
+        modeRow.addView(makeModePill(
+            label = otherBtnLabel,
+            active = otherActive || openTray == 2,
+            activeBg = "#60A5FA", activeTxt = "#0A101D",
+            idleBg = "#0F1D33", idleStroke = "#2563EB", idleTxt = "#93C5FD"
+        ) {
+            openTray = if (openTray == 2) 0 else 2
+            refreshSubModeTray()
+            refreshModeRow()
+        })
+
+        shutterBtn.text = if (isAutoBestMode) {
+            "★\n${selectedMode.label}"
         } else {
-            shutterBtn.text = when (selectedMode) {
-                CaptureMode.MOON -> "🌙\nLUNA"
+            when (selectedMode) {
+                CaptureMode.MOON -> "🌕\nLUNA"
                 CaptureMode.ND_FILTER -> "🌊\nND"
                 CaptureMode.ASTRO -> "🌌\nSTELLE"
                 CaptureMode.FOCUS_STACK -> "🔍\nFOCUS"

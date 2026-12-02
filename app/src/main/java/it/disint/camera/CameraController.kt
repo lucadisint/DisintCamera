@@ -100,6 +100,8 @@ class CameraController(
     private var expTimeRange: Range<Long> = Range(100_000L, 1_000_000_000L)
     private var isoRange: Range<Int> = Range(50, 3200)
     private var lowIsoFpsRange: Range<Int>? = null
+    private var lowLightFpsRange: Range<Int>? = null
+    @Volatile private var usingLowLightFps: Boolean = false
     private var supportsOis: Boolean = false
     private var supportsRawSensor: Boolean = false
     private var rawSurfaceBound: Boolean = false
@@ -310,6 +312,10 @@ class CameraController(
         val fpsRanges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
         lowIsoFpsRange = fpsRanges?.filter { it.upper == 30 }?.minByOrNull { it.lower }
             ?: fpsRanges?.minByOrNull { it.lower }
+        // Su S23 Ultra esistono [7,15] e [7,11]: in scarsa luce abbassano subito l'ISO del mirino di 2-4x!
+        lowLightFpsRange = fpsRanges?.filter { it.upper in 10..16 }?.minByOrNull { it.lower }
+            ?: fpsRanges?.filter { it.upper < 30 }?.minByOrNull { it.lower }
+        usingLowLightFps = false
 
         val oisModes = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION) ?: IntArray(0)
         supportsOis = oisModes.contains(CameraCharacteristics.LENS_OPTICAL_STABILIZATION_MODE_ON)
@@ -659,6 +665,15 @@ class CameraController(
             val now = System.currentTimeMillis()
             if (now - lastUiUpdate > 350L) {
                 lastUiUpdate = now
+                // Auto-FPS anti-ISO alti nel mirino: passa a [7,15]/[7,11] quando fa buio così il sensore apre il tempo invece di sparare ISO 14000!
+                if (!usingLowLightFps && lastIso > 850 && lowLightFpsRange != null) {
+                    usingLowLightFps = true
+                    updatePreviewRequest()
+                } else if (usingLowLightFps && lastIso < 260) {
+                    usingLowLightFps = false
+                    updatePreviewRequest()
+                }
+
                 val shutter = formatShutter(lastExposureNs)
                 val zLbl = if (currentZoom < 1f) String.format(Locale.US, "%.1f×", currentZoom) else "${currentZoom.toInt()}×"
                 val isNativeRawLens = isUltraWideActive || abs(currentZoom - 1.0f) < 0.15f
@@ -669,7 +684,16 @@ class CameraController(
                 }
                 val tripodTag = if (isTripodMode) " · 🔭TREPP." else ""
                 val resLabel = "$zLbl · $badge$tripodTag"
-                onTelemetry(shutter, lastIso, resLabel)
+                // Mostra l'ISO reale cappato di scatto quando il mirino Samsung sale oltre il limite anti-rumore!
+                val capIso = when {
+                    isTripodMode -> 100
+                    isNativeRawLens && rawSurfaceBound && supportsManualSensor -> 500
+                    currentZoom >= 8f && supportsManualSensor -> 640
+                    supportsManualSensor -> 400
+                    else -> lastIso
+                }
+                val shownIso = if (lastIso > capIso) capIso else lastIso
+                onTelemetry(shutter, shownIso, resLabel)
             }
         }
     }
@@ -694,6 +718,8 @@ class CameraController(
                 b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
                 b.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
             }
+            val activeFps = if (usingLowLightFps && lowLightFpsRange != null) lowLightFpsRange else lowIsoFpsRange
+            activeFps?.let { b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 b.set(CaptureRequest.CONTROL_ZOOM_RATIO, hardwareZoomRatio())
             }
@@ -820,10 +846,12 @@ class CameraController(
                 )
             }
 
-            // PERCORSO 1 (CORE v3.2): VERO MOTORE RAW 12-BIT MULTI-FRAME LINEARE STILE GCAM HDR+!
-            // Attivo su 1x (id=0) E SU 0.6x ULTRA-WIDE NATIVO (id=2) per HDR 3, HDR 5, NOTTE o DNG+!
+            // PERCORSO 1 (CORE v3.4): VERO MOTORE RAW 12-BIT MULTI-FRAME LINEARE CON TETTO ISO RIGIDO!
+            // Attivo su 1x (id=0) E SU 0.6x ULTRA-WIDE NATIVO (id=2) per HDR 3, HDR 5, NOTTE, DNG+,
+            // E ANCHE IN PRO quando la luce scende (lastIso > 250) per impedire a Samsung di sparare ISO 3200-14000!
             val wantRawHdr = isNativeRawLens && rawSurfaceBound && supportsManualSensor &&
-                    (mode == CaptureMode.HDR3 || mode == CaptureMode.HDR5 || mode == CaptureMode.NIGHT || saveDng)
+                    (mode == CaptureMode.HDR3 || mode == CaptureMode.HDR5 || mode == CaptureMode.NIGHT || saveDng ||
+                     (mode == CaptureMode.PRO && (lastIso > 250 || isTripodMode)))
 
             if (wantRawHdr) {
                 return@withContext captureRaw12MultiFrameHdr(
@@ -834,6 +862,21 @@ class CameraController(
                     timerSeconds = timerSeconds,
                     deviceOrientationDeg = deviceOrientationDeg,
                     saveDng = saveDng,
+                    t0 = t0,
+                    onStep = onStep
+                )
+            }
+
+            // PERCORSO 1B (TELE 3x / 10x ANTI-ISO ALTI): quando 3x/10x è in luce bassa (lastIso > 550 o NOTTE/Treppiede),
+            // usa una raffica manuale a ISO CAPPATI (max 400 su 3x, max 640 su 10x, max 100 su treppiede) fusa in C++!
+            if (!isNativeRawLens && supportsManualSensor && (lastIso > 550 || mode == CaptureMode.NIGHT || isTripodMode)) {
+                return@withContext captureTeleLowIsoStack(
+                    device = device,
+                    mode = mode,
+                    detailStrength = detailStrength,
+                    colorProfile = colorProfile,
+                    timerSeconds = timerSeconds,
+                    jpegRotation = jpegRotation,
                     t0 = t0,
                     onStep = onStep
                 )
@@ -1265,6 +1308,130 @@ class CameraController(
     }
 
     /**
+     * MOTORE ANTI-ISO ALTI PER TELEOBIETTIVI 3× / 10×:
+     * Scatta 4 frame full-ISP con AE_MODE_OFF e tetto ISO rigido (max 400 su 3x, max 640 su 10x,
+     * max 100 su treppiede) e li allinea + fonde in C++ per eliminare la grana da ISO 3200-14000!
+     */
+    private fun captureTeleLowIsoStack(
+        device: CameraDevice,
+        mode: CaptureMode,
+        detailStrength: Float,
+        colorProfile: Int,
+        timerSeconds: Int,
+        jpegRotation: Int,
+        t0: Long,
+        onStep: (String) -> Unit
+    ): SavedPhotoResult {
+        val session = captureSession ?: throw IllegalStateException("Sessione non pronta")
+        val jr = jpegReader ?: throw IllegalStateException("JPEG reader non pronto")
+        val tripodActive = isTripodMode || timerSeconds > 0
+        val is10x = currentZoom >= 8f
+
+        val maxIsoCap = when {
+            tripodActive -> 100
+            is10x -> 640
+            else -> 400
+        }.coerceIn(isoRange.lower, isoRange.upper)
+
+        val maxShutterMs = when {
+            tripodActive -> 500L
+            is10x -> 22L // ~1/45s sicuro con OIS su 10x
+            else -> 36L  // ~1/28s sicuro con OIS su 3x
+        }
+
+        val sceneProduct = lastExposureNs.toDouble() * lastIso.toDouble() * (lastPostRawBoost / 100.0)
+        val maxExpNs = (maxShutterMs * 1_000_000L).coerceAtMost(expTimeRange.upper)
+        var chosenIso = isoRange.lower.coerceAtLeast(50)
+        var chosenExpNs = (sceneProduct / chosenIso).toLong()
+        if (chosenExpNs > maxExpNs) {
+            chosenExpNs = maxExpNs
+            chosenIso = (sceneProduct / chosenExpNs).roundToInt().coerceIn(isoRange.lower, maxIsoCap)
+        }
+        chosenExpNs = chosenExpNs.coerceIn(expTimeRange.lower, maxExpNs)
+
+        val frameCount = 4
+        var hdrPtr = 0L
+        var added = 0
+        var outW = 0
+        var outH = 0
+        val zLbl = "${currentZoom.toInt()}×"
+        val lockedFocusDist = lastFocusDistance
+
+        try {
+            try { session.stopRepeating() } catch (_: Exception) {}
+            Thread.sleep(25L)
+
+            for (k in 0 until frameCount) {
+                onStep("Tele $zLbl Low-ISO ${k + 1}/$frameCount (ISO $chosenIso · ${formatShutter(chosenExpNs)})…")
+                val req = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                    addTarget(jr.surface)
+                    set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                    set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+                    set(CaptureRequest.SENSOR_EXPOSURE_TIME, chosenExpNs)
+                    set(CaptureRequest.SENSOR_SENSITIVITY, chosenIso)
+                    set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+                    set(CaptureRequest.CONTROL_AWB_LOCK, true)
+                    if (supportsManualFocus && lockedFocusDist >= 0f) {
+                        set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+                        set(CaptureRequest.LENS_FOCUS_DISTANCE, lockedFocusDist)
+                    } else {
+                        set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
+                        set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) set(CaptureRequest.CONTROL_ENABLE_ZSL, false)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) set(CaptureRequest.CONTROL_ZOOM_RATIO, hardwareZoomRatio())
+                    if (supportsOis) set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
+                    set(CaptureRequest.JPEG_QUALITY, 98.toByte())
+                    set(CaptureRequest.JPEG_ORIENTATION, jpegRotation)
+                }.build()
+
+                pendingJpegBytes = null
+                val latch = CountDownLatch(1)
+                jpegLatch = latch
+                session.capture(req, null, bgHandler)
+                latch.await(4500, TimeUnit.MILLISECONDS)
+                jpegLatch = null
+
+                val bytes = pendingJpegBytes ?: continue
+                val bmp = decodeUprightBitmap(bytes) ?: continue
+                if (hdrPtr == 0L) {
+                    outW = bmp.width
+                    outH = bmp.height
+                    hdrPtr = HdrNative.createSession(outW, outH)
+                }
+                if (bmp.width == outW && bmp.height == outH) {
+                    if (HdrNative.addBitmapFrame(hdrPtr, bmp)) added++
+                }
+                bmp.recycle()
+            }
+
+            if (hdrPtr == 0L || added == 0) throw IllegalStateException("Errore scatto Tele Low-ISO")
+            onStep("Fusione C++ Tele $zLbl ($added frame · ISO $chosenIso)…")
+            val outBmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+            val nativeMode = if (mode == CaptureMode.HDR3 || mode == CaptureMode.HDR5) HdrNative.MODE_SYNTHETIC_HDR else HdrNative.MODE_NIGHT_STACK
+            val ok = HdrNative.processToBitmap(hdrPtr, nativeMode, detailStrength, colorProfile, chosenIso, outBmp)
+            if (!ok) {
+                outBmp.recycle()
+                throw IllegalStateException("Errore fusione Tele C++")
+            }
+
+            val focal35 = if (is10x) "240" else "70"
+            val fl = characteristics?.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull()?.toString()
+            val ap = characteristics?.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)?.firstOrNull()?.toString()
+            val uri = saveBitmapJpegMaxQuality(outBmp, mode, chosenExpNs, chosenIso, ShotExif(chosenIso, chosenExpNs, ap, fl, focal35))
+            val thumb = Bitmap.createScaledBitmap(outBmp, 160, (160f * outBmp.height / outBmp.width).toInt().coerceAtLeast(120), true)
+            outBmp.recycle()
+
+            val elapsed = (System.currentTimeMillis() - t0) / 1000.0
+            val tripIcon = if (tripodActive) "🔭 " else ""
+            val summary = String.format(Locale.ITALY, "✓ %sTele %s %s (%d× · ISO %d · %s) %.1fs", tripIcon, zLbl, mode.label, added, chosenIso, formatShutter(chosenExpNs), elapsed)
+            return SavedPhotoResult(uri, thumb, summary)
+        } finally {
+            if (hdrPtr != 0L) HdrNative.releaseSession(hdrPtr)
+        }
+    }
+
+    /**
      * MODALITÀ 🌙 LUNA + CITTÀ ILLUMINATA (Doppia Esposizione Reale in 1 tocco):
      * 1. Cattura la città illuminata (RAW 12-bit 8x Notte su 1x, oppure Samsung AI su 3x/10x).
      * 2. Scatta 3 micro-esposizioni rapidissime a ISO 100 sulla Luna (regola Looney-11) e seleziona
@@ -1457,7 +1624,7 @@ class CameraController(
         val chars = characteristics ?: throw IllegalStateException("Caratteristiche non pronte")
 
         val tripodActive = isTripodMode || timerSeconds > 0
-        val maxIsoCap = (if (tripodActive) 100 else 800).coerceIn(isoRange.lower, isoRange.upper)
+        val maxIsoCap = (if (tripodActive) 100 else 500).coerceIn(isoRange.lower, isoRange.upper)
         val maxShutterMs = when {
             tripodActive -> 2000L // Auto-Treppiede fino a 2.0s puliti a ISO 50-100!
             isUltraWideActive || !supportsOis -> 55L
@@ -1586,13 +1753,14 @@ class CameraController(
 
         val tripodActive = isTripodMode || timerSeconds > 0
 
-        // ISO MASSIMO CAPPATO: su Treppiede blocca ISO a 50-100 con tempi lunghi fino a 1.0s!
-        // A mano libera: max 400 / 640 / 800 (mai ISO 14225!) con tempo sicuro OIS (1x) o 14mm (0.6x)
+        // ISO MASSIMO CAPPATO RIGOROSAMENTE:
+        // - Treppiede/Timer: ISO 50–100 (tempi fino a 2.0s)
+        // - Mano libera: PRO/HDR3 max 320, HDR5 max 400, NOTTE/LUNA max 500 (addio ISO 3200-14000!)
         val maxIsoCap = when {
             tripodActive -> 100
-            mode == CaptureMode.NIGHT || mode == CaptureMode.MOON -> 800
-            mode == CaptureMode.HDR5 -> 640
-            else -> 400
+            mode == CaptureMode.NIGHT || mode == CaptureMode.MOON -> 500
+            mode == CaptureMode.HDR5 -> 400
+            else -> 320
         }.coerceIn(isoRange.lower, isoRange.upper)
 
         val maxShutterMs = when {
@@ -2226,7 +2394,7 @@ class CameraController(
                 val exif = ExifInterface(pfd.fileDescriptor)
                 exif.setAttribute(ExifInterface.TAG_MAKE, Build.MANUFACTURER)
                 exif.setAttribute(ExifInterface.TAG_MODEL, Build.MODEL)
-                exif.setAttribute(ExifInterface.TAG_SOFTWARE, "Disint Camera v3.3 RAW+AI ${mode.label}")
+                exif.setAttribute(ExifInterface.TAG_SOFTWARE, "Disint Camera v3.4 RAW+AI ${mode.label}")
                 if (exif.getAttribute(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY).isNullOrEmpty()) {
                     exif.setAttribute(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY, iso.toString())
                 }

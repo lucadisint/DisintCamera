@@ -12,8 +12,8 @@ inline float clampf(float v, float lo, float hi) {
 /**
  * Sviluppo fotografico pro stile Lightroom/Capture One per singolo pixel sRGB [0..1]:
  *  - profile 0: Neutro      (fedeltà naturale + neri puliti + highlight roll-off + clarity lieve)
- *  - profile 1: Tramonto    (split-toning caldo su luci/mezzitoni + ombre pulite fresche + roll-off sole)
- *  - profile 2: Caldo+      (golden hour intenso + split-toning cinematografico + neri profondi)
+ *  - profile 1: Tramonto    (split-toning oro/ambra su luci/mezzitoni + ombre pulite fresche + roll-off sole)
+ *  - profile 2: Alba        (split-toning rosa-pesca/oro delicato sulle luci + ombre azzurro-mattino fresche)
  *  - profile 3: Mare        (effetto polarizzatore CPL: abbatte abbaglio, approfondisce blu/turchese)
  *  - profile 4: Montagna    (dehaze anti-foschia alpino + verdi bosco ricchi + clarity rocce/creste)
  *
@@ -84,21 +84,32 @@ inline void applyProPhotoGrade(
     y = 0.299f * r + 0.587f * g + 0.114f * b;
 
     // 4. Split-Toning & Grading selettivo per profilo (MAI una tinta piatta uniforme!)
-    if (profile == 1 || profile == 2) {
-        // TRAMONTO / CALDO+: Split-Toning pro!
-        // Luci e mezzitoni caldi dorati-ambrati; ombre profonde pulite e leggermente fresche (blu-ardesia)
-        float strength = (profile == 2) ? 1.0f : 0.58f;
+    if (profile == 1) {
+        // TRAMONTO: Split-Toning oro/ambra caldo su luci/mezzitoni + ombre pulite fresche
         float hiMidMask = clampf((y - 0.22f) / 0.55f, 0.0f, 1.0f) * (1.0f - 0.35f * clampf((y - 0.85f) / 0.15f, 0.0f, 1.0f));
         float shadowMask = clampf((0.30f - y) / 0.30f, 0.0f, 1.0f) * clampf(y / 0.06f, 0.0f, 1.0f);
 
-        // Luci/mezzitoni -> oro caldo
-        r += (0.058f * strength) * hiMidMask;
-        g += (0.018f * strength) * hiMidMask;
-        b -= (0.050f * strength) * hiMidMask;
+        r += 0.056f * hiMidMask;
+        g += 0.017f * hiMidMask;
+        b -= 0.048f * hiMidMask;
 
-        // Ombre pulite e leggermente fredde (contrasto cromatico cinematografico!)
-        r -= (0.012f * strength) * shadowMask;
-        b += (0.016f * strength) * shadowMask;
+        r -= 0.010f * shadowMask;
+        b += 0.014f * shadowMask;
+    } else if (profile == 2) {
+        // ALBA: Split-Toning autentico da prima luce!
+        // Luci e mezzitoni rosa-pesca/oro delicato; ombre azzurro-freddo cristallino del mattino!
+        float hiMidMask = clampf((y - 0.25f) / 0.52f, 0.0f, 1.0f) * (1.0f - 0.30f * clampf((y - 0.86f) / 0.14f, 0.0f, 1.0f));
+        float shadowMask = clampf((0.36f - y) / 0.36f, 0.0f, 1.0f) * clampf(y / 0.05f, 0.0f, 1.0f);
+
+        // Luci/mezzitoni -> rosa-pesca dorato morbido (NON arancione pesante!)
+        r += 0.052f * hiMidMask;
+        g += 0.010f * hiMidMask;
+        b -= 0.012f * hiMidMask;
+
+        // Ombre -> azzurro fresco mattutino pulitissimo
+        r -= 0.016f * shadowMask;
+        g += 0.004f * shadowMask;
+        b += 0.028f * shadowMask;
     } else if (profile == 3) {
         // MARE (Effetto Polarizzatore CPL):
         // Abbassa leggermente l'abbaglio sui blu/ciano luminosi e ne esalta profondità e trasparenza acqua!
@@ -128,8 +139,7 @@ inline void applyProPhotoGrade(
     float maxC = std::max(r, std::max(g, b));
     float minC = std::min(r, std::min(g, b));
     float curSat = (maxC > 1e-4f) ? ((maxC - minC) / maxC) : 0.0f;
-    float vibBase = (profile == 2) ? 0.26f
-                  : (profile == 1 || profile == 3) ? 0.20f
+    float vibBase = (profile == 1 || profile == 2 || profile == 3) ? 0.21f
                   : (profile == 4) ? 0.18f
                   : 0.09f;
     float vibGain = 1.0f + vibBase * (1.0f - curSat) * (1.0f - curSat);
