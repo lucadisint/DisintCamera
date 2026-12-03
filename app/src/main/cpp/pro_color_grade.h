@@ -32,6 +32,22 @@ inline void applyProPhotoGrade(
     g = clampf(g, 0.0f, 1.25f);
     b = clampf(b, 0.0f, 1.25f);
 
+    // Profilo 0 ("☀ Neutro"): FEDELTÀ COLORIMETRICA PURA (grading nullo per massima fedeltà DNG 1.4!)
+    // Applica solo una leggerissima micro-clarity sui mezzitoni per tridimensionalità, zero alterazioni di tinta/saturazione!
+    if (profile == 0) {
+        r = clampf(r, 0.0f, 1.0f);
+        g = clampf(g, 0.0f, 1.0f);
+        b = clampf(b, 0.0f, 1.0f);
+        float y = 0.299f * r + 0.587f * g + 0.114f * b;
+        float refBlur = (localCoarseY >= 0.0f) ? (0.65f * localBlurY + 0.35f * localCoarseY) : localBlurY;
+        float midBell = 4.0f * y * (1.0f - y);
+        float delta = clampf((y - refBlur) * 0.07f * midBell, -0.04f, 0.04f);
+        r = clampf(r + delta, 0.0f, 1.0f);
+        g = clampf(g + delta, 0.0f, 1.0f);
+        b = clampf(b + delta, 0.0f, 1.0f);
+        return;
+    }
+
     // 1. Highlight Roll-Off filmico morbido (sopra 0.78 comprime dolcemente preservando il colore!)
     auto rollOff = [](float v, float knee) -> float {
         if (v <= knee) return v;
@@ -135,27 +151,24 @@ inline void applyProPhotoGrade(
     g = clampf(g, 0.0f, 1.0f);
     b = clampf(b, 0.0f, 1.0f);
 
-    // 5. Saturazione naturale + Vibrance Selettiva (colori vivi e ricchi senza mai bruciare i canali saturi!)
+    // 5. Vibrance Selettiva per i profili creativi (1=Tramonto, 2=Alba, 3=Mare, 4=Montagna)
     float maxC = std::max(r, std::max(g, b));
     float minC = std::min(r, std::min(g, b));
     float curSat = (maxC > 1e-4f) ? ((maxC - minC) / maxC) : 0.0f;
-    float baseSat = (profile == 0) ? 1.11f : 1.15f;
-    float vibBase = (profile == 1 || profile == 2 || profile == 3) ? 0.30f
-                  : (profile == 4) ? 0.26f
-                  : 0.20f;
+    float baseSat = 1.06f;
+    float vibBase = (profile == 1 || profile == 2 || profile == 3) ? 0.20f : 0.16f;
     float vibGain = baseSat + vibBase * (1.0f - curSat) * (1.0f - curSat);
     float y2 = 0.299f * r + 0.587f * g + 0.114f * b;
     r = clampf(y2 + (r - y2) * vibGain, 0.0f, 1.0f);
     g = clampf(y2 + (g - y2) * vibGain, 0.0f, 1.0f);
     b = clampf(y2 + (b - y2) * vibGain, 0.0f, 1.0f);
 
-    // 6. Neri profondi e puliti + S-curve fotografica 3D (elimina ogni velo opaco/sbiadito!)
-    float sCurveWeight = (profile == 0) ? 0.20f : 0.26f;
+    // 6. Micro-rifinitura contrasto morbida (leggera, perché la curva filmica con toe è già nel RAW!)
+    float sCurveWeight = 0.10f;
     auto cleanTone = [sCurveWeight](float v) -> float {
         v = clampf(v, 0.0f, 1.0f);
-        float blackClean = (v < 0.14f) ? (v * (0.84f + 0.16f * (v / 0.14f))) : v;
-        float s = blackClean * blackClean * (3.0f - 2.0f * blackClean);
-        return clampf(blackClean * (1.0f - sCurveWeight) + s * sCurveWeight, 0.0f, 1.0f);
+        float s = v * v * (3.0f - 2.0f * v);
+        return clampf(v * (1.0f - sCurveWeight) + s * sCurveWeight, 0.0f, 1.0f);
     };
     r = cleanTone(r);
     g = cleanTone(g);

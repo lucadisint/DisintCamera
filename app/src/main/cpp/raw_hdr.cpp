@@ -804,47 +804,69 @@ Java_it_disint_camera_RawHdrNative_processRawToBitmap(
                 float cg = rawG * nWbG;
                 float cb = rawB * nWbB;
 
-                // Se almeno un canale grezzo è vicino a saturazione sensore (>0.92), evita clipping magenta
+                // Highlight recovery anti-magenta SOLO sui pixel realmente vicini alla saturazione sensore (>0.96)
                 float rawMax = std::max(rawR, std::max(rawG, rawB));
-                if (rawMax > 0.90f) {
-                    float satFrac = rClampf((rawMax - 0.90f) / 0.14f, 0.0f, 1.0f);
+                if (rawMax > 0.96f) {
+                    float satFrac = rClampf((rawMax - 0.96f) / 0.10f, 0.0f, 1.0f);
                     float maxC = std::max(cr, std::max(cg, cb));
                     cr = cr * (1.0f - satFrac) + maxC * satFrac;
                     cg = cg * (1.0f - satFrac) + maxC * satFrac;
                     cb = cb * (1.0f - satFrac) + maxC * satFrac;
                 }
 
-                float sr = std::max(0.0f, ccm[0] * cr + ccm[1] * cg + ccm[2] * cb);
-                float sg = std::max(0.0f, ccm[3] * cr + ccm[4] * cg + ccm[5] * cb);
-                float sb = std::max(0.0f, ccm[6] * cr + ccm[7] * cg + ccm[8] * cb);
+                // Mantiene anche eventuali valori negativi fuori gamut dopo la CCM (niente clipping duro!)
+                float sr = ccm[0] * cr + ccm[1] * cg + ccm[2] * cb;
+                float sg = ccm[3] * cr + ccm[4] * cg + ccm[5] * cb;
+                float sb = ccm[6] * cr + ccm[7] * cg + ccm[8] * cb;
 
                 linRgb[i3]     = sr;
                 linRgb[i3 + 1] = sg;
                 linRgb[i3 + 2] = sb;
-                linLum[i] = 0.2126f * sr + 0.7152f * sg + 0.0722f * sb;
+                linLum[i] = std::max(0.0f, 0.2126f * sr + 0.7152f * sg + 0.0722f * sb);
             }
         }
     });
 
-    // Auto-gain lineare bilanciato: porta il 50° percentile lineare in fascia naturale senza bruciare le luci!
+    // DefaultBlackRender (DNG 1.4): sottrazione automatica morbida del velo flare (1° percentile lineare)
+    std::vector<float> lumSamples;
+    lumSamples.reserve(nPix / 32 + 1);
     double sumLog = 0.0;
     size_t cntSample = 0;
-    for (size_t i = 0; i < nPix; i += 16) {
-        sumLog += std::log(linLum[i] + 1e-4);
+    for (size_t i = 0; i < nPix; i += 32) {
+        float lv = linLum[i];
+        lumSamples.push_back(lv);
+        sumLog += std::log(lv + 1e-4);
         cntSample++;
     }
-    float geoMean = static_cast<float>(std::exp(sumLog / std::max<size_t>(1, cntSample)));
-    float targetLinMid = 0.14f; // ~42% in sRGB
-    float autoGain = (geoMean > 1e-4f) ? rClampf(targetLinMid / geoMean, 0.8f, 6.5f) : 1.5f;
-    float baseGain = rClampf(0.55f * digitalGain + 0.45f * autoGain, 0.85f, 6.5f);
-    RLOGI("RAW develop: used=%d/%d geoMean=%.4f autoGain=%.2f baseGain=%.2f", usedFrames, n, geoMean, autoGain, baseGain);
+    float blackFlare = 0.0f;
+    if (lumSamples.size() > 100) {
+        size_t p01 = lumSamples.size() / 100;
+        std::nth_element(lumSamples.begin(), lumSamples.begin() + p01, lumSamples.end());
+        blackFlare = rClampf(lumSamples[p01] * 0.55f, 0.0f, 0.010f);
+    }
 
-    // 4. HDR+ Local Tone Mapping -> sRGB puro + Sviluppo Fotografico Pro (pro_color_grade.h)
+    // Esposizione lineare bilanciata (non sovraespone scene scure, mantiene profondità naturale!)
+    float geoMean = static_cast<float>(std::exp(sumLog / std::max<size_t>(1, cntSample)));
+    float targetLinMid = 0.135f;
+    float autoGain = (geoMean > 1e-4f) ? rClampf(targetLinMid / geoMean, 0.75f, 5.5f) : 1.4f;
+    float baseGain = rClampf(0.76f * digitalGain + 0.24f * autoGain, 0.80f, 5.8f);
+    RLOGI("RAW develop DNG1.4: used=%d/%d geoMean=%.4f flare=%.5f baseGain=%.2f", usedFrames, n, geoMean, blackFlare, baseGain);
+
+    // 4. Tone Mapping HDR+ con PIEDE (Toe) reale, curva filmica Naka-Rushton/Lottes (0.18->0.18, slope 1.13),
+    //    compressione morbida del gamut fuori sRGB e preservazione della tinta stile Adobe RGBTone!
     std::vector<float> localIllum = buildSmoothLocalIllum(linLum, w, h);
 
     std::vector<float> srgb(nPix * 3);
     std::vector<float> srgbY(nPix);
-    float shadowBoostMax = 1.0f + hdrStrength * 1.15f; // ombre aperte ma profonde e ricche (niente velo grigio!)
+    float shadowBoostMax = 1.0f + hdrStrength * 0.80f; // apre le ombre profonde SENZA appiattire i mezzitoni!
+
+    // Curva filmica fisiologica con vero toe: f(x) = x^1.38 / (x^1.38 + 0.4270)
+    // - f(0.01)=0.004 (toe pulito!), f(0.18)=0.180 (grigio medio esatto, pendenza 1.13!), shoulder infinito!
+    auto filmicToe = [](float x) -> float {
+        if (x <= 0.0f) return 0.0f;
+        float xp = std::pow(x, 1.38f);
+        return xp / (xp + 0.4270f);
+    };
 
     rawParallelFor(h, [&](int ys, int ye) {
         for (int y = ys; y < ye; ++y) {
@@ -853,28 +875,46 @@ Java_it_disint_camera_RawHdrNative_processRawToBitmap(
                 size_t i = row + x;
                 size_t i3 = i * 3;
 
-                // Guadagno locale adattivo: solleva le ombre scure, protegge le alte luci!
-                float locL = localIllum[i] * baseGain;
-                float shadowFactor = 1.0f / (1.0f + locL * 4.5f);
+                // Guadagno locale selettivo SOLO nelle ombre vere (decadimento rapido sui mezzitoni -> contrasto 3D!)
+                float locL = std::max(0.0f, localIllum[i] - blackFlare) * baseGain;
+                float locScaled = locL * 7.5f;
+                float shadowFactor = 1.0f / (1.0f + locScaled * std::sqrt(locScaled + 1e-4f));
                 float localGain = baseGain * (1.0f + (shadowBoostMax - 1.0f) * shadowFactor);
 
-                float r = linRgb[i3]     * localGain;
-                float g = linRgb[i3 + 1] * localGain;
-                float b = linRgb[i3 + 2] * localGain;
+                float r = (linRgb[i3]     - blackFlare) * localGain;
+                float g = (linRgb[i3 + 1] - blackFlare) * localGain;
+                float b = (linRgb[i3 + 2] - blackFlare) * localGain;
 
-                // Roll-off filmico morbido lineare + compensazione saturazione anti-sbiadimento HDR!
+                // Compressione morbida del gamut verso sRGB a tinta e luminanza costanti (evita hard-clip dei negativi!)
                 float lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
-                if (lum > 1e-5f) {
-                    float mappedLum = (lum * (1.0f + lum / 10.0f)) / (1.0f + lum * 0.85f);
-                    float scale = mappedLum / lum;
-                    r *= scale;
-                    g *= scale;
-                    b *= scale;
-                    // Compensa la desaturazione percettiva dovuta alla compressione dinamica HDR (+16% chroma lineare)
-                    float satComp = 1.16f;
-                    r = std::max(0.0f, mappedLum + (r - mappedLum) * satComp);
-                    g = std::max(0.0f, mappedLum + (g - mappedLum) * satComp);
-                    b = std::max(0.0f, mappedLum + (b - mappedLum) * satComp);
+                if (lum <= 1e-6f) {
+                    r = 0.0f; g = 0.0f; b = 0.0f;
+                } else {
+                    float minC = std::min(r, std::min(g, b));
+                    if (minC < 0.0f) {
+                        // Riduce la croma quel tanto che basta per rientrare in gamut preservando tinta esatta e Y!
+                        float k = lum / (lum - minC + 1e-6f);
+                        r = lum + (r - lum) * k;
+                        g = lum + (g - lum) * k;
+                        b = lum + (b - lum) * k;
+                    }
+
+                    // Applicazione ibrida stile Adobe RGBTone:
+                    // 65% curva per-canale (dà pienezza ai mezzitoni e sfuma dolcemente le alte luci)
+                    // + 35% curva su luminanza (stabilizza l'angolo di tinta sui colori saturi ed evita derive!)
+                    float fR = filmicToe(r);
+                    float fG = filmicToe(g);
+                    float fB = filmicToe(b);
+
+                    float fLum = filmicToe(lum);
+                    float lScale = fLum / lum;
+                    float lR = rClampf(r * lScale, 0.0f, 1.0f);
+                    float lG = rClampf(g * lScale, 0.0f, 1.0f);
+                    float lB = rClampf(b * lScale, 0.0f, 1.0f);
+
+                    r = 0.65f * fR + 0.35f * lR;
+                    g = 0.65f * fG + 0.35f * lG;
+                    b = 0.65f * fB + 0.35f * lB;
                 }
 
                 float sr = linearToSrgb(r);
