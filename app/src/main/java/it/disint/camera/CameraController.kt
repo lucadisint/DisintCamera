@@ -2004,12 +2004,22 @@ class CameraController(
         fun illuminantKelvin(ill: Int): Float = when (ill) {
             CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_STANDARD_A,
             CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_TUNGSTEN -> 2856f
+            CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_ISO_STUDIO_TUNGSTEN -> 3200f
+            // Fluorescenti: centro dell'intervallo CCT definito da EXIF
+            CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_WHITE_FLUORESCENT -> 3450f        // 3200-3700
             CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_FLUORESCENT,
-            CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_COOL_WHITE_FLUORESCENT -> 4200f
+            CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_COOL_WHITE_FLUORESCENT -> 4200f   // 3900-4500
+            CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_DAY_WHITE_FLUORESCENT -> 5000f    // 4600-5400
+            CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_DAYLIGHT_FLUORESCENT -> 6400f     // 5700-7100
+            CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_STANDARD_B -> 4874f
             CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_D50 -> 5003f
             CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_D55,
-            CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_DAYLIGHT -> 5503f
-            CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_D65 -> 6504f
+            CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_DAYLIGHT,
+            CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_FINE_WEATHER,
+            CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_FLASH -> 5503f
+            CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_D65,
+            CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_CLOUDY_WEATHER -> 6504f
+            CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_STANDARD_C -> 6774f
             CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_D75,
             CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_SHADE -> 7504f
             else -> 5003f
@@ -2034,6 +2044,22 @@ class CameraController(
         fun interpMat(m1: FloatArray, m2: FloatArray, w1: Float): FloatArray =
             FloatArray(9) { i -> m1[i] * w1 + m2[i] * (1f - w1) }
 
+        // Adattamento cromatico lineare di Bradford: bianco sorgente (XYZ, Y=1) -> D50 (xy 0.3457, 0.3585)
+        fun bradfordToD50(srcWhite: FloatArray): FloatArray {
+            val ma = floatArrayOf(
+                 0.8951f,  0.2664f, -0.1614f,
+                -0.7502f,  1.7135f,  0.0367f,
+                 0.0389f, -0.0685f,  1.0296f
+            )
+            val maInv = invert3x3(ma) ?: return identity
+            val d50 = floatArrayOf(0.96429f, 1f, 0.82510f)
+            val s = mulMatVec(ma, srcWhite)
+            val d = mulMatVec(ma, d50)
+            if (abs(s[0]) < 1e-6f || abs(s[1]) < 1e-6f || abs(s[2]) < 1e-6f) return identity
+            val k = floatArrayOf(d[0] / s[0], 0f, 0f, 0f, d[1] / s[1], 0f, 0f, 0f, d[2] / s[2])
+            return mul3x3(maInv, mul3x3(k, ma))
+        }
+
         val t1 = illuminantKelvin(ill1)
         val t2 = illuminantKelvin(ill2)
         val invT1 = 1.0f / t1
@@ -2044,7 +2070,10 @@ class CameraController(
         var cct = 5003f
         var w1 = 0.5f
         if (cm1 != null && cm2 != null && abs(invT1 - invT2) > 1e-6f) {
-            for (iter in 0 until 5) {
+            // Iterazione fino a convergenza (DNG 1.4 p.81: "Iterate until the xy values converge").
+            // Di norma 3-5 passaggi; con luci estreme e CM1/CM2 molto diverse ne servono fino a ~30.
+            for (iter in 0 until 50) {
+                val prevCct = cct
                 w1 = ((1.0f / cct - invT2) / (invT1 - invT2)).coerceIn(0f, 1f)
                 val cm = interpMat(cm1, cm2, w1)
                 val cc = interpMat(cc1, cc2, w1)
@@ -2057,6 +2086,7 @@ class CameraController(
                 val denom = (0.1858f - y).let { if (abs(it) < 1e-4f) 1e-4f else it }
                 val n = (x - 0.3320f) / denom
                 cct = (449f * n * n * n + 3525f * n * n + 6823.3f * n + 5520.33f).coerceIn(1800f, 14000f)
+                if (abs(cct - prevCct) < 0.5f) break
             }
             w1 = ((1.0f / cct - invT2) / (invT1 - invT2)).coerceIn(0f, 1f)
         } else {
@@ -2131,18 +2161,29 @@ class CameraController(
         }
         val camToXyz = cm?.let { invert3x3(mul3x3(cc, it)) }
         if (camToXyz != null) {
+            // DNG 1.4 p.81 (senza ForwardMatrix): CameraToXYZ_D50 = CA(bianco scena -> D50) * inv(CC * CM),
+            // con CA = adattamento lineare di Bradford. Il bianco della scena e' inv(CC*CM) * CameraNeutral.
+            val sceneWhite = mulMatVec(camToXyz, camNeutral)
+            val ca = if (sceneWhite[1] > 1e-6f) {
+                val w = floatArrayOf(sceneWhite[0] / sceneWhite[1], 1f, sceneWhite[2] / sceneWhite[1])
+                bradfordToD50(w)
+            } else identity
             val unWb = FloatArray(9)
             for (r in 0..2) {
                 unWb[r * 3 + 0] = camToXyz[r * 3 + 0] / wb[0].coerceAtLeast(0.1f)
                 unWb[r * 3 + 1] = camToXyz[r * 3 + 1] / wb[1].coerceAtLeast(0.1f)
                 unWb[r * 3 + 2] = camToXyz[r * 3 + 2] / wb[2].coerceAtLeast(0.1f)
             }
-            val mat = mul3x3(xyzD50ToSrgb, unWb)
-            for (r in 0..2) {
-                val rs = mat[r * 3] + mat[r * 3 + 1] + mat[r * 3 + 2]
-                if (abs(rs) > 0.1f) { mat[r * 3] /= rs; mat[r * 3 + 1] /= rs; mat[r * 3 + 2] /= rs }
-            }
-            lastCcmDiag = String.format(Locale.US, "inv(CC*CM) CCT=%.0fK", cct)
+            val mat = mul3x3(xyzD50ToSrgb, mul3x3(ca, unWb))
+            // Dopo CA le somme di riga sono gia' uguali tra loro: si corregge solo la scala
+            // (esposizione), con un unico fattore, senza alterare il bilanciamento tra le righe.
+            val rs0 = mat[0] + mat[1] + mat[2]
+            val rs1 = mat[3] + mat[4] + mat[5]
+            val rs2 = mat[6] + mat[7] + mat[8]
+            val meanRs = (rs0 + rs1 + rs2) / 3f
+            if (abs(meanRs) > 0.1f) for (i in 0..8) mat[i] /= meanRs
+            lastCcmDiag = String.format(Locale.US, "Bradford*inv(CC*CM) CCT=%.0fK rowSum=[%.3f,%.3f,%.3f]",
+                cct, rs0 / meanRs, rs1 / meanRs, rs2 / meanRs)
             return mat
         }
 
