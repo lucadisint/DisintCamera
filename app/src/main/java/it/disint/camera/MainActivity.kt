@@ -74,6 +74,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private var warmthLevel: Int = 1 // 0=Neutro, 1=Tramonto, 2=Alba, 3=Mare, 4=Montagna
     private var detailLevel: Int = 2 // DEFAULT: 2=Ultra! (0=Morbido, 1=Nitido, 2=Ultra)
     private var saveBrackets: Boolean = false
+    private var calibrationMode: Boolean = false // 🎯 JPG+DNG con lo stesso nome in DCIM/DisintCamera/Calibrazione
     private var geotagEnabled: Boolean = true // DEFAULT: GPS sempre attivo all'avvio!
     private var gridModePref: Int = 1 // 0=Off, 1=Grid 3x3, 2..5=Spirale Aurea (4 rotazioni)
     private var showZebrasPref: Boolean = false
@@ -121,6 +122,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         // Migrazione pulita v3.4: imposta default Ultra (2) e GPS attivo (true)!
         detailLevel = if (schema < 2) 2 else p.getInt("detailLevel", 2).coerceIn(0, 2)
         saveBrackets = p.getBoolean("saveBrackets", false)
+        calibrationMode = p.getBoolean("calibrationMode", false)
         gridModePref = if (p.contains("gridMode")) p.getInt("gridMode", 1).coerceIn(0, 5)
                        else if (p.getBoolean("showGrid", true)) 1 else 0
         showZebrasPref = p.getBoolean("showZebras", false)
@@ -141,6 +143,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             .putInt("warmthLevel", warmthLevel)
             .putInt("detailLevel", detailLevel)
             .putBoolean("saveBrackets", saveBrackets)
+            .putBoolean("calibrationMode", calibrationMode)
             .putInt("gridMode", gridModePref)
             .putBoolean("showZebras", showZebrasPref)
             .putBoolean("show916Guide", show916Pref)
@@ -227,15 +230,24 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             showBanner(msg, autoHideMs = 2200L)
         }
         aebBtn = makeTopChip("DNG") {
-            saveBrackets = !saveBrackets
+            // Ciclo a 3 stati: DNG spento -> DNG+ -> 🎯 Calibrazione -> DNG spento
+            when {
+                calibrationMode -> { calibrationMode = false; saveBrackets = false }
+                saveBrackets -> { calibrationMode = true }
+                else -> { saveBrackets = true }
+            }
             savePrefs()
             refreshTopChips()
-            val msg = if (saveBrackets) {
-                "DNG+ ATTIVO: salva in Galleria sia il JPG 100% fuso sia il file RAW .DNG 12-bit originale"
-            } else {
-                "DNG+ disattivo: salva solo il JPG 100% sviluppato dal RAW 12-bit"
+            val msg = when {
+                calibrationMode ->
+                    "🎯 CALIBRAZIONE: ogni scatto salva JPG + DNG con lo stesso nome in DCIM/DisintCamera/Calibrazione, " +
+                    "profilo Neutro e dati colore nell'EXIF. Usa 1× o 0.6× in HDR 3, HDR 5, Notte o PRO"
+                saveBrackets ->
+                    "DNG+ ATTIVO: salva in Galleria sia il JPG 100% fuso sia il file RAW .DNG 12-bit originale"
+                else ->
+                    "DNG+ disattivo: salva solo il JPG 100% sviluppato dal RAW 12-bit"
             }
-            showBanner(msg, autoHideMs = 2800L)
+            showBanner(msg, autoHideMs = if (calibrationMode) 5000L else 2800L)
         }
         listOf(timerBtn, gridBtn, warmthBtn, detailBtn, aebBtn).forEach { topBar.addView(it) }
         root.addView(topBar)
@@ -685,11 +697,12 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 val res = cameraController.captureProPhoto(
                     mode = selectedMode,
                     detailStrength = detail,
-                    colorProfile = warmthLevel,
+                    colorProfile = if (calibrationMode) 0 else warmthLevel,
                     timerSeconds = timerSeconds,
                     deviceOrientationDeg = deviceOrientationDeg,
-                    saveDng = saveBrackets,
-                    useHardwareAi = isAutoBestMode
+                    saveDng = saveBrackets || calibrationMode,
+                    useHardwareAi = isAutoBestMode,
+                    calibration = calibrationMode
                 ) { stepMsg ->
                     runOnUiThread { showBanner(stepMsg) }
                 }
@@ -747,8 +760,12 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         detailBtn.text = when (detailLevel) { 0 -> "✦ Morb."; 2 -> "✦ Ultra"; else -> "✦ Nitido" }
         styleTopChip(detailBtn, detailLevel >= 1)
 
-        aebBtn.text = if (saveBrackets) "🎞 DNG+" else "🎞 DNG"
-        styleTopChip(aebBtn, saveBrackets)
+        aebBtn.text = when {
+            calibrationMode -> "🎯 CAL"
+            saveBrackets -> "🎞 DNG+"
+            else -> "🎞 DNG"
+        }
+        styleTopChip(aebBtn, saveBrackets || calibrationMode)
 
         guide916Btn.setTextColor(if (show916Pref) Color.parseColor("#0A101D") else Color.parseColor("#94A3B8"))
         guide916Btn.background = if (show916Pref) pillBg("#FBBF24", "#FBBF24", 12) else pillBg("#141C2E", "#26334D", 12)

@@ -121,6 +121,9 @@ class CameraController(
     // Blocco Tap-to-Focus temporaneo (5s) per impedire che l'AF scappi prima dello scatto
     companion object {
         const val TAP_FOCUS_HOLD_MS = 5000L
+        /** Sottocartelle di DCIM per le foto normali e per gli scatti di calibrazione. */
+        const val GALLERY_DIR = "DisintCamera"
+        const val CALIBRATION_DIR = "DisintCamera/Calibrazione"
     }
     @Volatile private var focusHoldUntilMs: Long = 0L
     @Volatile private var activeFocusRegion: Array<MeteringRectangle>? = null
@@ -419,7 +422,9 @@ class CameraController(
         saveDng: Boolean,
         mode: CaptureMode,
         rotationDeg: Int,
-        onStep: (String) -> Unit
+        onStep: (String) -> Unit,
+        dngFileName: String? = null,
+        dngRelativeDir: String = GALLERY_DIR
     ): Pair<Int, Boolean> {
         val framesCopy: List<RawBufferedFrame>
         val resultsCopy: Map<Long, TotalCaptureResult>
@@ -465,7 +470,7 @@ class CameraController(
                 }
                 if (idx == 0 && saveDng && exactRes != null) {
                     onStep("Salvataggio file DNG 12-bit originale…")
-                    dngSaved = saveDngFile(chars, exactRes, img, mode, rotationDeg)
+                    dngSaved = saveDngFile(chars, exactRes, img, mode, rotationDeg, dngFileName, dngRelativeDir)
                 }
             }
         } finally {
@@ -805,6 +810,7 @@ class CameraController(
         deviceOrientationDeg: Int,
         saveDng: Boolean = false,
         useHardwareAi: Boolean = false,
+        calibration: Boolean = false,
         onStep: (String) -> Unit
     ): SavedPhotoResult? = withContext(Dispatchers.IO) {
         val device = cameraDevice ?: return@withContext null
@@ -817,6 +823,28 @@ class CameraController(
         val isNativeRawLens = isUltraWideActive || isMain1x
 
         try {
+            // CALIBRAZIONE: serve il percorso RAW (JPG sviluppato + DNG dello stesso scatto)
+            if (calibration) {
+                val rawMode = mode == CaptureMode.HDR3 || mode == CaptureMode.HDR5 ||
+                        mode == CaptureMode.NIGHT || mode == CaptureMode.PRO
+                if (!rawMode) throw IllegalStateException("Calibrazione: usa HDR 3, HDR 5, Notte o PRO")
+                if (!(isNativeRawLens && rawSurfaceBound && supportsManualSensor)) {
+                    throw IllegalStateException("Calibrazione: serve l'obiettivo 1× o 0.6× (RAW)")
+                }
+                return@withContext captureRaw12MultiFrameHdr(
+                    device = device,
+                    mode = mode,
+                    detailStrength = detailStrength,
+                    colorProfile = 0,
+                    timerSeconds = timerSeconds,
+                    deviceOrientationDeg = deviceOrientationDeg,
+                    saveDng = true,
+                    t0 = t0,
+                    onStep = onStep,
+                    calibration = true
+                )
+            }
+
             // MODALITÀ DEDICATE CREATIVE PRO v3.3:
             if (mode == CaptureMode.MOON) {
                 return@withContext captureMoonOverCity(
@@ -1761,10 +1789,16 @@ class CameraController(
         deviceOrientationDeg: Int,
         saveDng: Boolean,
         t0: Long,
-        onStep: (String) -> Unit
+        onStep: (String) -> Unit,
+        calibration: Boolean = false
     ): SavedPhotoResult {
         val session = captureSession ?: throw IllegalStateException("Sessione non pronta")
         val rr = rawReader ?: throw IllegalStateException("RAW reader non pronto")
+        // Calibrazione: JPG e DNG con lo stesso nome base in una sottocartella dedicata
+        val calBaseName = if (calibration) {
+            "CAL_${mode.name}_${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())}"
+        } else null
+        val outDir = if (calibration) CALIBRATION_DIR else GALLERY_DIR
         val chars = characteristics ?: throw IllegalStateException("Caratteristiche non pronte")
 
         val tripodActive = isTripodMode || timerSeconds > 0
@@ -1892,7 +1926,11 @@ class CameraController(
             resLatch.await(1500, TimeUnit.MILLISECONDS)
 
             val rotation = (sensorOrientation + deviceOrientationDeg) % 360
-            val (ingestedFrames, dngSaved) = ingestBufferedRawFrames(sessionPtr, chars, saveDng, mode, rotation, onStep)
+            val (ingestedFrames, dngSaved) = ingestBufferedRawFrames(
+                sessionPtr, chars, saveDng, mode, rotation, onStep,
+                dngFileName = calBaseName?.let { "$it.dng" },
+                dngRelativeDir = outDir
+            )
 
             if (ingestedFrames == 0) {
                 throw IllegalStateException("Nessun frame RAW ricevuto, riprova")
@@ -1940,12 +1978,31 @@ class CameraController(
             val ap = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)?.firstOrNull()?.toString()
             val focal35 = if (isUltraWideActive) "14" else "23"
             val exifInfo = ShotExif(chosenIso, chosenExpNs, ap, fl, focal35)
-            val uri = saveBitmapJpegMaxQuality(finalBmp, mode, chosenExpNs, chosenIso, exifInfo)
+            val calJson = if (calibration) {
+                buildCalibrationJson(
+                    baseName = calBaseName ?: "", mode = mode,
+                    iso = chosenIso, expNs = chosenExpNs, digitalGain = digitalGain,
+                    hdrStrength = hdrStrength, detailStrength = detailStrength,
+                    wb = wb, ccm = ccm, usedFrames = usedFrames, ingestedFrames = ingestedFrames,
+                    dngSaved = dngSaved, tripod = tripodActive
+                )
+            } else null
+            val uri = saveBitmapJpegMaxQuality(
+                finalBmp, mode, chosenExpNs, chosenIso, exifInfo,
+                fileName = calBaseName?.let { "$it.jpg" },
+                relativeDir = outDir,
+                userComment = calJson
+            )
             val thumb = Bitmap.createScaledBitmap(finalBmp, 160, (160f * finalBmp.height / finalBmp.width).toInt().coerceAtLeast(120), true)
             finalBmp.recycle()
 
             val elapsed = (System.currentTimeMillis() - t0) / 1000.0
-            val dngTag = if (dngSaved) " +DNG" else ""
+            val dngTag = when {
+                calibration && dngSaved -> " 🎯CAL+DNG"
+                calibration -> " 🎯CAL (DNG NON salvato!)"
+                dngSaved -> " +DNG"
+                else -> ""
+            }
             val tripIcon = if (tripodActive) "🔭 " else ""
             val summary = String.format(
                 Locale.ITALY,
@@ -2015,16 +2072,18 @@ class CameraController(
         result: TotalCaptureResult,
         rawImage: Image,
         mode: CaptureMode,
-        rotationDeg: Int
+        rotationDeg: Int,
+        fileName: String? = null,
+        relativeDir: String = GALLERY_DIR
     ): Boolean {
         return try {
             val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-            val name = "DISINT_${mode.name}_${ts}.dng"
+            val name = fileName ?: "DISINT_${mode.name}_${ts}.dng"
             val values = ContentValues().apply {
                 put(MediaStore.Images.Media.DISPLAY_NAME, name)
                 put(MediaStore.Images.Media.MIME_TYPE, "image/x-adobe-dng")
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_DCIM}/DisintCamera")
+                    put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_DCIM}/$relativeDir")
                     put(MediaStore.Images.Media.IS_PENDING, 1)
                 }
             }
@@ -2352,13 +2411,15 @@ class CameraController(
         mode: CaptureMode,
         expNs: Long,
         iso: Int,
-        preservedExif: ShotExif? = null
+        preservedExif: ShotExif? = null,
+        relativeDir: String = GALLERY_DIR,
+        userComment: String? = null
     ): Uri {
         val values = ContentValues().apply {
             put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
             put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_DCIM}/DisintCamera")
+                put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_DCIM}/$relativeDir")
                 put(MediaStore.Images.Media.IS_PENDING, 1)
             }
         }
@@ -2386,6 +2447,7 @@ class CameraController(
                 preservedExif?.focalLength?.let { if (exif.getAttribute(ExifInterface.TAG_FOCAL_LENGTH).isNullOrEmpty()) exif.setAttribute(ExifInterface.TAG_FOCAL_LENGTH, it) }
                 preservedExif?.focal35?.let { if (exif.getAttribute(ExifInterface.TAG_FOCAL_LENGTH_IN_35MM_FILM).isNullOrEmpty()) exif.setAttribute(ExifInterface.TAG_FOCAL_LENGTH_IN_35MM_FILM, it) }
                 getLastKnownLocationSafe()?.let { loc -> exif.setGpsInfo(loc) }
+                userComment?.let { exif.setAttribute(ExifInterface.TAG_USER_COMMENT, it) }
                 exif.saveAttributes()
             }
         } catch (_: Exception) {}
@@ -2401,14 +2463,68 @@ class CameraController(
         mode: CaptureMode,
         expNs: Long,
         iso: Int,
-        preservedExif: ShotExif? = null
+        preservedExif: ShotExif? = null,
+        fileName: String? = null,
+        relativeDir: String = GALLERY_DIR,
+        userComment: String? = null
     ): Uri {
         val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-        val name = "DISINT_${mode.name}_${ts}.jpg"
+        val name = fileName ?: "DISINT_${mode.name}_${ts}.jpg"
         val jpegBytes = ByteArrayOutputStream(5 * 1024 * 1024).apply {
             bmp.compress(Bitmap.CompressFormat.JPEG, 100, this)
         }.toByteArray()
-        return saveRawJpegBytes(jpegBytes, name, mode, expNs, iso, preservedExif)
+        return saveRawJpegBytes(jpegBytes, name, mode, expNs, iso, preservedExif, relativeDir, userComment)
+    }
+
+    /**
+     * Dati dello sviluppo per la calibrazione colore, salvati come JSON (solo ASCII) nell'EXIF UserComment
+     * del JPG: restano sempre attaccati alla foto. Servono a capire, confrontando JPG e DNG, se un errore
+     * di colore viene dal bilanciamento del bianco, dalla matrice o dalla curva dei toni.
+     */
+    private fun buildCalibrationJson(
+        baseName: String,
+        mode: CaptureMode,
+        iso: Int,
+        expNs: Long,
+        digitalGain: Float,
+        hdrStrength: Float,
+        detailStrength: Float,
+        wb: FloatArray,
+        ccm: FloatArray,
+        usedFrames: Int,
+        ingestedFrames: Int,
+        dngSaved: Boolean,
+        tripod: Boolean
+    ): String {
+        fun arr(a: FloatArray) = org.json.JSONArray().apply { a.forEach { put(it.toDouble()) } }
+        val versionName = try {
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "?"
+        } catch (_: Exception) { "?" }
+        return org.json.JSONObject().apply {
+            put("type", "disint_calibration")
+            put("schema", 1)
+            put("app", versionName)
+            put("base", baseName)
+            put("dng", if (dngSaved) "$baseName.dng" else org.json.JSONObject.NULL)
+            put("mode", mode.name)
+            put("lens", if (isUltraWideActive) "0.6x" else "1x")
+            put("cameraId", activePhysicalId)
+            put("iso", iso)
+            put("exposureNs", expNs)
+            put("tripod", tripod)
+            put("framesUsed", usedFrames)
+            put("framesIngested", ingestedFrames)
+            put("digitalGain", digitalGain.toDouble())
+            put("hdrStrength", hdrStrength.toDouble())
+            put("detailStrength", detailStrength.toDouble())
+            put("colorProfile", 0)
+            put("wbGains", arr(wb))
+            put("asShotNeutral", arr(liveNeutralPoint))
+            put("camToSrgb", arr(ccm))
+            put("ccmDiag", lastCcmDiag.replace(Regex("[^\\x20-\\x7E]"), "?"))
+            put("blackLevels", arr(liveBlackLevels))
+            put("whiteLevel", liveWhiteLevel.toDouble())
+        }.toString()
     }
 
     fun closeCamera() {
