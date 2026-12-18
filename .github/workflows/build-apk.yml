@@ -23,6 +23,22 @@ jobs:
         with:
           gradle-version: '8.11.1'
 
+      - name: Test curva dei toni (C++)
+        run: |
+          g++ -std=c++17 -O1 -Wall -Wextra -Iapp/src/main/cpp app/src/test/cpp/tone_curve_test.cpp -o /tmp/tone_curve_test
+          /tmp/tone_curve_test
+
+      - name: Test unitari (matematica colore DNG)
+        run: gradle testDebugUnitTest
+
+      - name: Carica report test
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: DisintCamera-test-report
+          path: app/build/reports/tests/testDebugUnitTest/
+          if-no-files-found: ignore
+
       - name: Prepara keystore firma Release
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}

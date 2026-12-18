@@ -8,6 +8,7 @@
 #include <thread>
 #include <vector>
 #include "pro_color_grade.h"
+#include "tone_curve.h"
 
 #define RAW_TAG "DisintRawHDR"
 #define RLOGI(...) __android_log_print(ANDROID_LOG_INFO, RAW_TAG, __VA_ARGS__)
@@ -852,21 +853,20 @@ Java_it_disint_camera_RawHdrNative_processRawToBitmap(
     float baseGain = rClampf(0.76f * digitalGain + 0.24f * autoGain, 0.80f, 5.8f);
     RLOGI("RAW develop DNG1.4: used=%d/%d geoMean=%.4f flare=%.5f baseGain=%.2f", usedFrames, n, geoMean, blackFlare, baseGain);
 
-    // 4. Tone Mapping HDR+ con PIEDE (Toe) reale, curva filmica Naka-Rushton/Lottes (0.18->0.18, slope 1.13),
-    //    compressione morbida del gamut fuori sRGB e preservazione della tinta stile Adobe RGBTone!
+    // 4. Tone Mapping: curva dei toni in stop (tone_curve.h): grigio 0.18->0.18, contrasto mezzitoni 1.30,
+    //    bianco pieno al clipping reale del sensore; compressione morbida del gamut fuori sRGB e
+    //    preservazione della tinta stile Adobe RGBTone.
     std::vector<float> localIllum = buildSmoothLocalIllum(linLum, w, h);
 
     std::vector<float> srgb(nPix * 3);
     std::vector<float> srgbY(nPix);
     float shadowBoostMax = 1.0f + hdrStrength * 0.80f; // apre le ombre profonde SENZA appiattire i mezzitoni!
 
-    // Curva filmica fisiologica con vero toe: f(x) = x^1.38 / (x^1.38 + 0.4270)
-    // - f(0.01)=0.004 (toe pulito!), f(0.18)=0.180 (grigio medio esatto, pendenza 1.13!), shoulder infinito!
-    auto filmicToe = [](float x) -> float {
-        if (x <= 0.0f) return 0.0f;
-        float xp = std::pow(x, 1.38f);
-        return xp / (xp + 0.4270f);
-    };
+    // Curva dei toni con bianco agganciato al clipping: un pixel saturo (raw 1.0, canale a guadagno WB minimo)
+    // vale baseGain dopo l'esposizione, quindi li' la curva arriva a 1.0. La vecchia curva
+    // x^1.38/(x^1.38+0.427) non arrivava mai al bianco (1.0 -> 0.70, cioe' 214/255) e aveva poco
+    // contrasto sui mezzitoni (pendenza 1.13): bianchi grigi e immagine slavata.
+    const disint_tone::ToneCurve filmicToe(baseGain);
 
     rawParallelFor(h, [&](int ys, int ye) {
         for (int y = ys; y < ye; ++y) {
@@ -877,7 +877,9 @@ Java_it_disint_camera_RawHdrNative_processRawToBitmap(
 
                 // Guadagno locale selettivo SOLO nelle ombre vere (decadimento rapido sui mezzitoni -> contrasto 3D!)
                 float locL = std::max(0.0f, localIllum[i] - blackFlare) * baseGain;
-                float locScaled = locL * 7.5f;
+                // Fattore 20 (era 7.5): il guadagno extra resta nelle ombre vere (+73% a 0.01, +10% sul grigio
+                // con hdrStrength=1) invece di schiarire anche i mezzitoni, che appiattiva l'immagine.
+                float locScaled = locL * 20.0f;
                 float shadowFactor = 1.0f / (1.0f + locScaled * std::sqrt(locScaled + 1e-4f));
                 float localGain = baseGain * (1.0f + (shadowBoostMax - 1.0f) * shadowFactor);
 
@@ -954,7 +956,9 @@ Java_it_disint_camera_RawHdrNative_processRawToBitmap(
                 float b = srgb[i3 + 2];
 
                 // Sviluppo fotografico pro completo!
-                disint_grade::applyProPhotoGrade(r, g, b, blurY[i], coarseY[i], colorProfile);
+                // La curva dei toni ha gia' la spalla: niente secondo roll-off, che riportava i bianchi a 235/255
+                disint_grade::applyProPhotoGrade(r, g, b, blurY[i], coarseY[i], colorProfile,
+                                                 /*skipHighlightRollOff=*/true);
 
                 if (doSharp) {
                     float dy = srgbY[i] - blurY[i];

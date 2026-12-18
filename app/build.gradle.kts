@@ -11,8 +11,8 @@ android {
         applicationId = "it.disint.camera"
         minSdk = 26
         targetSdk = 36
-        versionCode = 17
-        versionName = "3.5.1"
+        versionCode = 18
+        versionName = "3.5.2"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -69,4 +69,6 @@ dependencies {
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("androidx.exifinterface:exifinterface:1.3.7")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+
+    testImplementation("junit:junit:4.13.2")
 }

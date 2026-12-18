@@ -21,12 +21,15 @@ inline float clampf(float v, float lo, float hi) {
  *  - r, g, b: pixel sRGB in ingresso [0..1] (modificati in-place)
  *  - localBlurY: luminanza locale sfocata 5x5 (per Clarity sui mezzitoni)
  *  - localCoarseY: luminanza morbida a largo raggio (opzionale, per Dehaze/contrast; se < 0 usa localBlurY)
+ *  - skipHighlightRollOff: true quando l'immagine ha gia' una curva dei toni con spalla (sviluppo RAW):
+ *    il roll-off riporterebbe il bianco 1.0 a ~0.92 (235/255)
  */
 inline void applyProPhotoGrade(
         float &r, float &g, float &b,
         float localBlurY,
         float localCoarseY,
-        int profile) {
+        int profile,
+        bool skipHighlightRollOff = false) {
 
     r = clampf(r, 0.0f, 1.25f);
     g = clampf(g, 0.0f, 1.25f);
@@ -57,7 +60,7 @@ inline void applyProPhotoGrade(
     };
     float knee = (profile == 1 || profile == 2) ? 0.74f : 0.78f;
     float lum0 = 0.299f * r + 0.587f * g + 0.114f * b;
-    if (lum0 > knee) {
+    if (!skipHighlightRollOff && lum0 > knee) {
         float mapped = rollOff(lum0, knee);
         float sc = mapped / (lum0 + 1e-6f);
         r *= sc;
