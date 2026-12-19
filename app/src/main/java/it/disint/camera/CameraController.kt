@@ -121,8 +121,9 @@ class CameraController(
     // Blocco Tap-to-Focus temporaneo (5s) per impedire che l'AF scappi prima dello scatto
     companion object {
         const val TAP_FOCUS_HOLD_MS = 5000L
-        /** Sottocartelle di DCIM per le foto normali e per gli scatti di calibrazione. */
+        /** Sottocartelle di DCIM per foto normali, file RAW DNG+ e scatti di calibrazione. */
         const val GALLERY_DIR = "DisintCamera"
+        const val DNG_DIR = "DisintCamera/DNG"
         const val CALIBRATION_DIR = "DisintCamera/Calibrazione"
     }
     @Volatile private var focusHoldUntilMs: Long = 0L
@@ -136,6 +137,7 @@ class CameraController(
     @Volatile var evBias: Float = 0.0f
     @Volatile var aeLocked: Boolean = false
     @Volatile var geotagEnabled: Boolean = true
+    @Volatile var crop916: Boolean = false
     @Volatile var currentGyroRadSec: Float = 0f
     // Auto-Treppiede col giroscopio: rileva stabilità continua (<0.015 rad/s per 1.5s) e sblocca tempi lunghi a ISO 50-100!
     @Volatile var isTripodMode: Boolean = false
@@ -424,7 +426,7 @@ class CameraController(
         rotationDeg: Int,
         onStep: (String) -> Unit,
         dngFileName: String? = null,
-        dngRelativeDir: String = GALLERY_DIR
+        dngRelativeDir: String = DNG_DIR
     ): Pair<Int, Boolean> {
         val framesCopy: List<RawBufferedFrame>
         val resultsCopy: Map<Long, TotalCaptureResult>
@@ -1929,7 +1931,7 @@ class CameraController(
             val (ingestedFrames, dngSaved) = ingestBufferedRawFrames(
                 sessionPtr, chars, saveDng, mode, rotation, onStep,
                 dngFileName = calBaseName?.let { "$it.dng" },
-                dngRelativeDir = outDir
+                dngRelativeDir = if (calibration) CALIBRATION_DIR else DNG_DIR
             )
 
             if (ingestedFrames == 0) {
@@ -1991,7 +1993,8 @@ class CameraController(
                 finalBmp, mode, chosenExpNs, chosenIso, exifInfo,
                 fileName = calBaseName?.let { "$it.jpg" },
                 relativeDir = outDir,
-                userComment = calJson
+                userComment = calJson,
+                allowCrop916 = !calibration
             )
             val thumb = Bitmap.createScaledBitmap(finalBmp, 160, (160f * finalBmp.height / finalBmp.width).toInt().coerceAtLeast(120), true)
             finalBmp.recycle()
@@ -2074,7 +2077,7 @@ class CameraController(
         mode: CaptureMode,
         rotationDeg: Int,
         fileName: String? = null,
-        relativeDir: String = GALLERY_DIR
+        relativeDir: String = DNG_DIR
     ): Boolean {
         return try {
             val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
@@ -2305,13 +2308,22 @@ class CameraController(
         val shutterStr = formatShutter(realExpNs)
         val needsFinishing = colorProfile != 0 || detailStrength > 0.25f
 
-        if (!needsFinishing) {
+        if (!needsFinishing && !crop916) {
             onStep("Salvataggio JPG 100% originale in Galleria…")
             val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
             val uri = saveRawJpegBytes(rawJpeg, "DISINT_${mode.name}_${ts}.jpg", mode, realExpNs, realIso, realExif)
             val thumb = decodeSmallThumb(rawJpeg)
             val elapsed = (System.currentTimeMillis() - t0) / 1000.0
             return SavedPhotoResult(uri, thumb, String.format(Locale.ITALY, "✓ %s · ISO %d · %s (%.1fs)", engineLabel, realIso, shutterStr, elapsed))
+        }
+        if (!needsFinishing && crop916) {
+            onStep("Ritaglio 9:16 e salvataggio JPG 100%…")
+            val bmp = decodeUprightBitmap(rawJpeg) ?: throw IllegalStateException("Errore lettura JPEG")
+            val uri = saveBitmapJpegMaxQuality(bmp, mode, realExpNs, realIso, realExif)
+            val thumb = Bitmap.createScaledBitmap(bmp, 160, (160f * bmp.height / bmp.width).toInt().coerceAtLeast(120), true)
+            bmp.recycle()
+            val elapsed = (System.currentTimeMillis() - t0) / 1000.0
+            return SavedPhotoResult(uri, thumb, String.format(Locale.ITALY, "✓ %s 9:16 · ISO %d · %s (%.1fs)", engineLabel, realIso, shutterStr, elapsed))
         }
 
         onStep("Rifinitura colore/nitidezza JPG 100%…")
@@ -2458,6 +2470,26 @@ class CameraController(
         return uri
     }
 
+    private fun cropBitmapTo916(src: Bitmap): Bitmap {
+        val w = src.width
+        val h = src.height
+        if (w <= 0 || h <= 0) return src
+        val isPortrait = h >= w
+        val targetW: Int
+        val targetH: Int
+        if (isPortrait) {
+            targetH = h
+            targetW = ((h * 9L) / 16L).toInt().coerceIn(1, w)
+        } else {
+            targetW = w
+            targetH = ((w * 9L) / 16L).toInt().coerceIn(1, h)
+        }
+        if (kotlin.math.abs(targetW - w) <= 2 && kotlin.math.abs(targetH - h) <= 2) return src
+        val left = ((w - targetW) / 2).coerceAtLeast(0)
+        val top = ((h - targetH) / 2).coerceAtLeast(0)
+        return Bitmap.createBitmap(src, left, top, targetW, targetH)
+    }
+
     private fun saveBitmapJpegMaxQuality(
         bmp: Bitmap,
         mode: CaptureMode,
@@ -2466,13 +2498,19 @@ class CameraController(
         preservedExif: ShotExif? = null,
         fileName: String? = null,
         relativeDir: String = GALLERY_DIR,
-        userComment: String? = null
+        userComment: String? = null,
+        allowCrop916: Boolean = true
     ): Uri {
         val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val name = fileName ?: "DISINT_${mode.name}_${ts}.jpg"
-        val jpegBytes = ByteArrayOutputStream(5 * 1024 * 1024).apply {
-            bmp.compress(Bitmap.CompressFormat.JPEG, 100, this)
-        }.toByteArray()
+        val toSave = if (crop916 && allowCrop916) cropBitmapTo916(bmp) else bmp
+        val jpegBytes = try {
+            ByteArrayOutputStream(5 * 1024 * 1024).apply {
+                toSave.compress(Bitmap.CompressFormat.JPEG, 100, this)
+            }.toByteArray()
+        } finally {
+            if (toSave !== bmp) toSave.recycle()
+        }
         return saveRawJpegBytes(jpegBytes, name, mode, expNs, iso, preservedExif, relativeDir, userComment)
     }
 

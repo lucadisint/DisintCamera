@@ -33,6 +33,9 @@ data class BestShotAnalysis(
     val targetNormY: Float,
     val histBins: FloatArray,
     val clippedHighlightPct: Float,
+    val medianLum: Int,
+    val p95Lum: Int,
+    val darkPct: Float,
     val zebraMask: ByteArray,
     val zebraW: Int,
     val zebraH: Int
@@ -466,6 +469,9 @@ class SceneAnalyzer {
             targetNormY = smoothTgtY,
             histBins = normHist,
             clippedHighlightPct = clipPct,
+            medianLum = p50,
+            p95Lum = p95,
+            darkPct = darkPct,
             zebraMask = zebraMask,
             zebraW = zw,
             zebraH = zh

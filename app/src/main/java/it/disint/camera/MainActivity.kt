@@ -45,6 +45,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private lateinit var shutterBtn: TextView
     private lateinit var thumbView: ImageView
     private lateinit var lockBtn: TextView
+    private lateinit var evAutoBtn: TextView
     private lateinit var evLabel: TextView
     private lateinit var evSeek: SeekBar
     private lateinit var zoomRow: LinearLayout
@@ -67,6 +68,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private var isAutoBestMode: Boolean = true
     private var manualStyleOverride: Boolean = false
     private var manualEvOverride: Boolean = false
+    private var autoEvEnabled: Boolean = true
+    private var autoEvDirStreak: Int = 0
+    private var autoEvLastDir: Int = 0
     private var selectedMode: CaptureMode = CaptureMode.HDR3
     private var lastHdrMode: CaptureMode = CaptureMode.HDR3
     private var openTray: Int = 0 // 0=chiuso, 1=HDR(3/5), 2=ALTRO(Notte/Luna/ND/Stelle/Focus)
@@ -127,6 +131,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                        else if (p.getBoolean("showGrid", true)) 1 else 0
         showZebrasPref = p.getBoolean("showZebras", false)
         show916Pref = p.getBoolean("show916Guide", false)
+        autoEvEnabled = p.getBoolean("autoEvEnabled", true)
         // GPS sempre attivo di default all'avvio dell'app!
         geotagEnabled = true
         if (schema < 2) {
@@ -147,6 +152,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             .putInt("gridMode", gridModePref)
             .putBoolean("showZebras", showZebrasPref)
             .putBoolean("show916Guide", show916Pref)
+            .putBoolean("autoEvEnabled", autoEvEnabled)
             .putBoolean("geotagEnabled", geotagEnabled)
             .apply()
     }
@@ -243,7 +249,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     "🎯 CALIBRAZIONE: ogni scatto salva JPG + DNG con lo stesso nome in DCIM/DisintCamera/Calibrazione, " +
                     "profilo Neutro e dati colore nell'EXIF. Usa 1× o 0.6× in HDR 3, HDR 5, Notte o PRO"
                 saveBrackets ->
-                    "DNG+ ATTIVO: salva in Galleria sia il JPG 100% fuso sia il file RAW .DNG 12-bit originale"
+                    "DNG+ ATTIVO: JPG 100% in DCIM/DisintCamera e RAW .DNG 12-bit in DCIM/DisintCamera/DNG"
                 else ->
                     "DNG+ disattivo: salva solo il JPG 100% sviluppato dal RAW 12-bit"
             }
@@ -278,11 +284,16 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             }
             setOnClickListener {
                 show916Pref = !show916Pref
+                cameraController.crop916 = show916Pref
                 overlayView.show916Guide = show916Pref
                 overlayView.invalidate()
                 savePrefs()
                 refreshTopChips()
-                showBanner(if (show916Pref) "▯ Cornice guida 9:16 attiva (ritaglio perfetto per Storie/Reels)" else "▯ Cornice guida 9:16 disattivata", autoHideMs = 2200L)
+                showBanner(
+                    if (show916Pref) "▯ 9:16 ATTIVO: scatta e salva già ritagliato 9:16 (Stories WhatsApp / Instagram)"
+                    else "▯ 9:16 spento: scatta a sensore pieno 4:3",
+                    autoHideMs = 2400L
+                )
             }
         }
         gpsBtn = TextView(this).apply {
@@ -379,12 +390,37 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
         bottomPanel.addView(zoomRow)
 
-        // Riga Slider Esposizione EV (-3.0 .. +3.0)
+        // Riga Slider Esposizione EV (-3.0 .. +3.0) con pulsante AUTO luci/ombre
         val evRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 bottomMargin = dp(8)
+            }
+        }
+        evAutoBtn = TextView(this).apply {
+            text = "AUTO"
+            gravity = Gravity.CENTER
+            textSize = 10.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = dp(6)
+            }
+            setOnClickListener {
+                autoEvEnabled = !autoEvEnabled
+                autoEvDirStreak = 0
+                autoEvLastDir = 0
+                if (autoEvEnabled) {
+                    manualEvOverride = false
+                }
+                savePrefs()
+                refreshEvAutoBtn()
+                showBanner(
+                    if (autoEvEnabled) "☀ EV AUTO attivo: bilancia automaticamente luci e ombre"
+                    else "EV manuale: regola la barra come preferisci",
+                    autoHideMs = 2200L
+                )
             }
         }
         evLabel = TextView(this).apply {
@@ -394,10 +430,14 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             setTextColor(Color.parseColor("#FBBF24"))
             width = dp(62)
             setOnClickListener {
+                autoEvEnabled = false
                 manualEvOverride = false
+                autoEvDirStreak = 0
                 cameraController.evBias = 0f
                 evLabel.text = "EV 0.0"
                 evSeek.progress = 30
+                savePrefs()
+                refreshEvAutoBtn()
                 cameraController.updatePreviewRequest()
             }
         }
@@ -408,6 +448,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
                     if (!fromUser) return
+                    if (autoEvEnabled) {
+                        autoEvEnabled = false
+                        savePrefs()
+                        refreshEvAutoBtn()
+                    }
                     manualEvOverride = true
                     val ev = (p - 30) / 10f
                     cameraController.evBias = ev
@@ -418,6 +463,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 override fun onStopTrackingTouch(sb: SeekBar?) {}
             })
         }
+        evRow.addView(evAutoBtn)
         evRow.addView(evLabel)
         evRow.addView(evSeek)
         bottomPanel.addView(evRow)
@@ -529,6 +575,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         )
 
         cameraController.geotagEnabled = geotagEnabled
+        cameraController.crop916 = show916Pref
         overlayView.gridMode = gridModePref
         overlayView.showZebras = showZebrasPref
         overlayView.show916Guide = show916Pref
@@ -626,6 +673,10 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                         overlayView.showBestShotCoach = isAutoBestMode
                         overlayView.updateBestShot(analysis)
 
+                        if (autoEvEnabled && !cameraController.aeLocked) {
+                            updateAutoEv(analysis)
+                        }
+
                         if (isAutoBestMode) {
                             applyBestShotRecommendation(analysis)
                         } else {
@@ -634,6 +685,60 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     }
                 }
             }
+        }
+    }
+
+    private fun refreshEvAutoBtn() {
+        evAutoBtn.setTextColor(if (autoEvEnabled) Color.parseColor("#0A101D") else Color.parseColor("#94A3B8"))
+        evAutoBtn.background = if (autoEvEnabled) pillBg("#FBBF24", "#FBBF24", 12) else pillBg("#141C2E", "#26334D", 12)
+    }
+
+    /**
+     * Regolazione automatica EV a ciclo chiuso:
+     * - Protegge le alte luci evitando bruciature (clippedHighlightPct > 1.8% o p95 >= 246 con scena chiara)
+     * - Alza dolcemente le scene troppo scure solo se c'è margine sulle alte luci
+     * - Usa isteresi e passi da 0.1 EV per evitare oscillazioni dello slider
+     */
+    private fun updateAutoEv(a: BestShotAnalysis) {
+        val clip = a.clippedHighlightPct
+        val med = a.medianLum
+        val p95 = a.p95Lum
+        val dark = a.darkPct
+
+        val dir: Int
+        val step: Float
+        when {
+            clip > 5.0f -> { dir = -1; step = 0.2f }
+            clip > 1.8f || (p95 >= 246 && med > 138) -> { dir = -1; step = 0.1f }
+            clip < 0.6f && med < 52 -> { dir = 1; step = 0.2f }
+            clip < 0.6f && (med < 84 || (dark > 42f && p95 < 220)) -> { dir = 1; step = 0.1f }
+            else -> { dir = 0; step = 0f }
+        }
+
+        if (dir == 0) {
+            autoEvDirStreak = 0
+            autoEvLastDir = 0
+            return
+        }
+
+        if (dir == autoEvLastDir) {
+            autoEvDirStreak++
+        } else {
+            autoEvLastDir = dir
+            autoEvDirStreak = 1
+        }
+
+        val urgent = (dir < 0 && clip > 4.5f) || (dir > 0 && med < 50)
+        if (!urgent && autoEvDirStreak < 2) return
+
+        val curEv = cameraController.evBias
+        val nextEv = ((curEv + dir * step) * 10f).roundToInt() / 10f
+        val clamped = nextEv.coerceIn(-1.5f, 1.2f)
+        if (abs(clamped - curEv) >= 0.05f) {
+            cameraController.evBias = clamped
+            evLabel.text = String.format(Locale.US, "EV %+.1f", clamped)
+            evSeek.progress = (30 + (clamped * 10f).roundToInt()).coerceIn(0, 60)
+            cameraController.updatePreviewRequest()
         }
     }
 
@@ -650,7 +755,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
         if (chipsChanged) refreshTopChips()
 
-        if (!manualEvOverride && abs(cameraController.evBias - a.recommendedEv) > 0.05f) {
+        if (!manualEvOverride && !autoEvEnabled && abs(cameraController.evBias - a.recommendedEv) > 0.05f) {
             cameraController.evBias = a.recommendedEv
             evLabel.text = String.format(Locale.US, "EV %+.1f", a.recommendedEv)
             evSeek.progress = (30 + (a.recommendedEv * 10f).roundToInt()).coerceIn(0, 60)
@@ -774,6 +879,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         gpsBtn.text = if (gpsOn) "📍GPS" else "📍Off"
         gpsBtn.setTextColor(if (gpsOn) Color.parseColor("#34D399") else Color.parseColor("#64748B"))
         gpsBtn.background = if (gpsOn) pillBg("#07261C", "#34D399", 12) else pillBg("#141C2E", "#26334D", 12)
+        refreshEvAutoBtn()
     }
 
     private fun styleTopChip(tv: TextView, active: Boolean) {
